@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Кино по клику</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="kino.js"></script>
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img width="28" height="28" src="icon48.png" alt="">
+    <h1>Кино <span>по клику</span></h1>
+    <span class="source">Поиск по Кинопоиску</span>
+  </header>
+  <main>
+    <form role="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+      <input type="text" maxlength="512" placeholder="Название или ссылка Кинопоиска" aria-label="Название или ссылка Кинопоиска" autofocus autocomplete="off" spellcheck="false">
+      <button id="clear" type="button" aria-label="Очистить" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+      </button>
+    </form>
+    <div id="current" hidden>
+      <button id="go" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4c0-1 1-2 2-1l14 8q1.5 1 0 2L7 21c-1 1-2 0-2-1Z"/></svg>
+        Открыть на KinoKino
+      </button>
+    </div>
+    <p id="status" role="status"></p>
+    <button id="openKP" hidden>Открыть Кинопоиск в фоне и продолжить</button>
+    <div id="results"></div>
+    <nav hidden aria-label="Страницы результатов">
+      <button id="prev" title="Предыдущая страница (Page Up)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Назад</button>
+      <span id="counter" aria-live="polite"></span>
+      <button id="next" title="Следующая страница (Page Down)">Далее<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+    </nav>
+    <button id="retry" hidden>Повторить поиск</button>
+    <footer hidden><kbd>↑</kbd><kbd>↓</kbd> Выбрать <kbd>Enter</kbd> Открыть</footer>
+  </main>
+</body>
+</html>

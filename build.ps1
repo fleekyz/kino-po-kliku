@@ -1,0 +1,29 @@
+#Requires -Version 7.0
+$ErrorActionPreference = 'Stop'
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    $source = Join-Path $PSScriptRoot 'extension'
+    $manifest = Get-Content -Raw -LiteralPath (Join-Path $source 'manifest.json') | ConvertFrom-Json
+    node --test tests/extension.test.cjs
+    if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+
+    $output = Join-Path $PSScriptRoot 'dist'
+    New-Item -ItemType Directory -Force -Path $output | Out-Null
+    $file = Join-Path $output "KinoPoKliku-$($manifest.version)-store.zip"
+    $files = @(Get-ChildItem -LiteralPath $source -File | Sort-Object Name)
+    Compress-Archive -LiteralPath $files.FullName -DestinationPath $file -Force
+    $zip = [IO.Compression.ZipFile]::OpenRead($file)
+    try {
+        $diff = Compare-Object $files.Name $zip.Entries.FullName -CaseSensitive
+        if ($diff) { throw 'Unexpected ZIP contents' }
+        foreach ($entry in $zip.Entries) {
+            $inputStream = $entry.Open()
+            try { $actual = (Get-FileHash -InputStream $inputStream -Algorithm SHA256).Hash }
+            finally { $inputStream.Dispose() }
+            $expected = (Get-FileHash -LiteralPath (Join-Path $source $entry.FullName) -Algorithm SHA256).Hash
+            if ($actual -ne $expected) { throw "File mismatch: $($entry.FullName)" }
+        }
+    } finally { $zip.Dispose() }
+    Write-Output "ZIP: $file"
+    Write-Output "SHA-256: $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+} finally { Pop-Location }
