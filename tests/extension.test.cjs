@@ -21,11 +21,12 @@ test('Manifest V3, browser permissions and package contents', () => {
   assert.deepEqual(manifest.content_scripts[0].matches, origins);
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self';/);
-  const expected = ['manifest.json','kino.js','page.js','popup.js','popup.css','popup.html',
+  assert.deepEqual(manifest.background, {service_worker:'background.js',type:'module'});
+  const expected = ['manifest.json','kino.js','page.js','popup.js','popup.css','popup.html','library.js','background.js',
     'icon16.png','icon32.png','icon48.png','icon128.png'];
   assert.deepEqual(fs.readdirSync(dir).sort(), expected.sort());
   for (const f of expected) assert.ok(fs.lstatSync(path.join(dir,f)).isFile());
-  for (const name of expected.filter(s => s.endsWith('.js'))) new vm.Script(read(name), { filename:name });
+  for (const name of ['kino.js','page.js','popup.js']) new vm.Script(read(name), { filename:name });
 });
 
 test('Links keep only the film or series identifier', () => {
@@ -63,4 +64,62 @@ test('Anonymous title search uses only the configured endpoint', async () => {
   assert.equal((await client.search('Тест & кино')).length,0);
   assert.match(read('page.js'),/credentials:\s*'omit'/);
   assert.match(read('popup.js'),/crossOrigin\s*=\s*'anonymous'/);
+});
+
+test('Favorites survive history deletion and contain only card details', async () => {
+  const {Library} = await import('../extension/library.js');
+  const item = {id:25,type:'film',title:'Тест',rating:'8.2',years:'2022',poster:'https://example.com/',
+    query:'private',time:555,rawUrl:'https://kinopoisk.ru/film/25/?from=search'};
+  const state = Library.apply(undefined,{action:'visit',item},10);
+  Library.apply(state,{action:'save',item:state.history[0]});
+  Library.apply(state,{action:'save',item:{type:'film',id:'25'}});
+  assert.deepEqual(state.favorites,[{id:'25',type:'film',title:'Тест',years:'2022',rating:'8.2'}]);
+  assert.deepEqual(state.history,[{...state.favorites[0],time:10}]);
+  Library.apply(state,{action:'forget',item});
+  assert.equal(state.history.length,0);
+  assert.equal(state.favorites.length,1);
+  Library.apply(state,{action:'visit',item});
+  Library.apply(state,{action:'clear'});
+  assert.equal(state.history.length,0);
+  assert.equal(state.favorites.length,1);
+  Library.apply(state,{action:'unsave',item});
+  assert.deepEqual(state.favorites,[]);
+});
+
+test('History keeps the latest 100 distinct cards, moves repeats to the top and preserves titles', async () => {
+  const {Library} = await import('../extension/library.js');
+  const state = Library.apply(undefined,{action:'read'});
+  for(let id=1; id<=101; id++) {
+    Library.apply(state,{action:'visit',item:{type:'series',id,title:'Серия '+id}},id);
+  }
+  assert.equal(state.history.length,100);
+  assert.equal(state.history.at(-1).id,'2');
+  Library.apply(state,{action:'visit',item:{type:'series',id:'20'}},500);
+  assert.equal(state.history[0].title,'Серия 20');
+  assert.equal(state.history[0].time,500);
+  assert.equal(state.history[1].id,'101');
+  assert.equal(state.history.filter(c=>c.id==='20').length,1);
+  assert.throws(()=>Library.apply(state,{action:'visit',item:{type:'series',id:'1/2'}}));
+  assert.throws(()=>Library.apply(state,{action:'save',item:{type:'bad',id:'2'}}));
+  assert.equal(state.history.length,100);
+});
+
+test('Only popup manages lists, page may report only its own card, incognito is excluded', async () => {
+  const {Library} = await import('../extension/library.js');
+  const runtime = {id:'test', getURL:file=>'chrome-extension://test/'+file};
+  const page = {id:runtime.id,frameId:0,url:'https://www.kinopoisk.ru/film/25/?x=1',tab:{incognito:false}};
+  const popup = {id:runtime.id,url:runtime.getURL('popup.html')};
+  const visit = {action:'visit',item:{type:'film',id:'25',title:'Фильм — Кинопоиск',extra:'ignore'}};
+  const authorize = (message,sender) => Library.authorize(message,sender,runtime);
+  assert.deepEqual(authorize(visit,page),{popup:false,message:{action:'visit',item:{type:'film',id:'25',title:'Фильм'}}});
+  for (const action of ['read','clear','save','unsave','forget']) {
+    assert.equal(authorize({action},page),null);
+    assert.ok(authorize({action},popup).popup);
+  }
+  for(const override of [{id:'foreign'},{frameId:1},{tab:{incognito:true}},
+    {url:'https://kinopoisk.ru/series/25/'},{url:'https://kinopoisk.ru/film/250/'},
+    {url:'https://example.com/film/25/'},{url:'http://kinopoisk.ru/film/25/'}]) {
+    assert.equal(authorize(visit,{...page,...override}),null);
+  }
+  assert.equal(authorize({action:'read'},{...popup,tab:{incognito:true}}),null);
 });

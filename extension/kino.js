@@ -1,6 +1,6 @@
 'use strict';
 
-const Kino = (() => {
+globalThis.Kino = (() => {
   function target({type, id}) {
     if (!['series','film'].includes(type) ||
         !(typeof id === 'string' || Number.isSafeInteger(id)) ||
@@ -69,5 +69,12 @@ const Kino = (() => {
     return suggestions(await response.json());
   }
 
-  return {parseLink, target, suggestions, search};
+  function cardTitle(text) {
+    if (typeof text !== 'string') return '';
+    return text.split(/\s+(?:[—–|-]\s+)?(?:Кинопоиск|Kinopoisk)\s*$/i)[0]
+      .replace(/\s+—\s+(?:смотреть|трейлер|описание).*$/i, '')
+      .replace(/\s+/g,' ').trim().slice(0,200);
+  }
+
+  return {parseLink, target, suggestions, search, cardTitle};
 })();

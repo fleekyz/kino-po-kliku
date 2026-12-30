@@ -25,14 +25,28 @@
   button.textContent = 'Открыть на KinoKino';
   shadow.append(css, button);
   let destination = null;
-  button.addEventListener('click', event => {
+  button.addEventListener('click', async event => {
     event.stopImmediatePropagation();
     if (!event.isTrusted || event.defaultPrevented || !host.isConnected) return;
     const card = Kino.parseLink(location.href);
-    if (!card || !destination || Kino.target(card) !== destination) return;
+    if (!card || !destination || Kino.target(card) !== destination || button.disabled) return;
+    const url = destination;
+    button.disabled = true;
+    try {
+      if (!chrome.extension.inIncognitoContext) {
+        card.title = Kino.cardTitle(document.querySelector('h1')?.textContent || document.title);
+        await Promise.race([
+          chrome.runtime.sendMessage({action:'visit', item:card}),
+          new Promise(resolve => setTimeout(resolve, 900))
+        ]);
+      }
+    } catch { /* Navigation still works if local storage is unavailable. */ }
+    button.disabled = false;
+    const current = Kino.parseLink(location.href);
+    if (!current || Kino.target(current) !== url || !host.isConnected) return;
     // Keep the link outside the shared page DOM, with an explicit target and no referrer.
     const link = document.createElement('a');
-    link.href = destination;
+    link.href = url;
     link.target = '_self';
     link.referrerPolicy = 'no-referrer';
     link.rel = 'noreferrer noopener';
