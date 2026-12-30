@@ -46,10 +46,42 @@ test('Asynchronous processing is polled without resending the ZIP', async()=>{
 });
 
 test('Unexpected responses, timeouts and processing failures cannot report success', async()=>{
-  for (const response of [{status:400},{uploadState:'FAILED'},{uploadState:'SUCCEEDED',crxVersion:'1.2.0'},
+  for (const response of [{status:400},{uploadState:'FAILED'},{uploadState:'SUCCEEDED'},{uploadState:'SUCCEEDED',crxVersion:'1.2.0'},
     {uploadState:'IN_PROGRESS'},{}]) {
     const {result,calls}=simulate(published,response,...Array(15).fill({lastAsyncUploadState:'IN_PROGRESS'}));
     await assert.rejects(result);
     assert.equal(calls.filter(u=>u===upload).length,1);
+  }
+});
+
+for (const state of ['REJECTED','CANCELLED']) {
+  test(state + ' does not block a corrected draft', async () => {
+    const {result,calls} = simulate({...published,submittedItemRevisionStatus:{state}},
+      {uploadState:'SUCCEEDED',crxVersion:options.version});
+    await result;
+    assert.deepEqual(calls,[status,upload]);
+  });
+}
+
+test('Staged, pending and unknown submissions never trigger a POST', async () => {
+  for (const state of ['STAGED','PENDING_REVIEW','UNKNOWN',undefined]) {
+    const {result,calls} = simulate({...published,submittedItemRevisionStatus:{state}});
+    await assert.rejects(result);
+    assert.deepEqual(calls,[status]);
+  }
+});
+
+test('Every published channel must have a known and strictly lower numeric version', async () => {
+  for (const versions of [[],['1.10.0'],['1.3'],['1.3.0.0'],['1.2.9','1.3.0.1'],['bad'],[undefined]]) {
+    const {result,calls} = simulate({publishedItemRevisionStatus:{
+      distributionChannels:versions.map(crxVersion=>({crxVersion}))}});
+    await assert.rejects(result);
+    assert.deepEqual(calls,[status]);
+  }
+});
+
+test('Invalid versions are rejected before contacting the store', async () => {
+  for (const version of ['01.3.2','1.65536.0','0.0.0']) {
+    await assert.rejects(uploadDraft({...options,version}, () => assert.fail('Unexpected request')), /версия пакета/);
   }
 });

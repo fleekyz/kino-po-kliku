@@ -36,8 +36,6 @@ jobs:
           $version = (Get-Content -Raw extension/manifest.json | ConvertFrom-Json).version
           if ($version -cne $env:REQUESTED) { throw "Версия в main — $version" }
           ./build.ps1
-          node --test tests/store.test.mjs
-          if ($LASTEXITCODE) { throw 'Ошибка проверки загрузчика' }
           Copy-Item -LiteralPath "dist/KinoPoKliku-$version-store.zip" -Destination package.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

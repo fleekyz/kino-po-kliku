@@ -4,8 +4,14 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $source = Join-Path $PSScriptRoot 'extension'
     $manifest = Get-Content -Raw -LiteralPath (Join-Path $source 'manifest.json') | ConvertFrom-Json
-    node --test tests/extension.test.cjs
+    node --test tests/extension.test.cjs tests/store.test.mjs tests/page.test.cjs
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        npm ci --prefix tests --ignore-scripts --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw 'Browser test setup failed' }
+        node --test tests/browser.test.cjs
+        if ($LASTEXITCODE -ne 0) { throw 'Browser tests failed' }
+    }
 
     $output = Join-Path $PSScriptRoot 'dist'
     New-Item -ItemType Directory -Force -Path $output | Out-Null

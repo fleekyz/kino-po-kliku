@@ -26,24 +26,54 @@
   shadow.append(css, button);
   let destination = null;
   function pagePoster() {
-    const candidates = [
-      document.querySelector('img[class*="poster" i][src*="/get-kinopoisk-image/"]')?.src,
-      document.querySelector('[class*="poster" i] img[src*="/get-kinopoisk-image/"]')?.src,
+    const canonical = document.querySelector('link[rel="canonical"]')?.href ||
+      document.querySelector('meta[property="og:url"]')?.content;
+    if (canonical && Kino.target(Kino.parseLink(canonical)) !== destination) return null;
+    const header = document.querySelector('h1')?.closest('[class*="styles_header__"]');
+    for (const candidate of [
       document.querySelector('meta[property="og:image"]')?.content,
-      document.querySelector('link[rel="image_src"]')?.href
-    ];
-    for (const candidate of candidates) {
+      document.querySelector('link[rel="image_src"]')?.href,
+      header?.querySelector('[class*="poster" i] img, img[class*="poster" i]')?.src
+    ]) {
       if (!/^(?:https:)?\/\/avatars\.mds\.yandex\.net\//.test(candidate)) continue;
       const url = Kino.posterUrl(candidate);
       if (url) return url;
     }
     return null;
   }
+
+  const pending = new Map();
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html') ||
-        message?.type !== 'kinokino-poster' || !destination || message.target !== destination) return;
-    reply({poster:pagePoster()});
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
+    if (message?.type === 'kinokino-poster') {
+      if (destination && message.target === destination && Kino.target(Kino.parseLink(location.href)) === destination)
+        reply({poster:pagePoster()});
+      return;
+    }
+    if (location.origin !== 'https://www.kinopoisk.ru' || message?.type !== 'kinokino-more' ||
+        !Kino.isTitle(message.query)) return;
+    const query = message.query.trim();
+    if (!pending.has(query)) {
+      pending.set(query, moreResults(query).catch(() => ({error:true})).finally(() => pending.delete(query)));
+    }
+    pending.get(query).then(reply);
+    return true;
   });
+
+  async function moreResults(keyword) {
+    const response = await fetch('https://graphql.kinopoisk.ru/graphql/?operationName=SuggestSearchTop', {
+      method:'POST', credentials:'omit', referrerPolicy:'no-referrer', redirect:'error',
+      signal:AbortSignal.timeout(9000), cache:'no-store',
+      headers:{'Content-Type':'application/json', 'service-id':'25'},
+      body:JSON.stringify({operationName:'SuggestSearchTop', query:SEARCH_OPERATION,
+        variables:{keyword,limit:50,withUserData:false,seasonSubscriptionsSupported:true}})
+    });
+    if (!response.ok) throw Error('HTTP ' + response.status);
+    const {data} = await response.json();
+    if (!Array.isArray(data?.suggest?.top?.movies)) throw Error('Missing results');
+    return {items:Kino.suggestions(data)};
+  }
+
   button.addEventListener('click', async event => {
     event.stopImmediatePropagation();
     if (!event.isTrusted || event.defaultPrevented || !host.isConnected) return;
@@ -54,12 +84,9 @@
     try {
       if (!chrome.extension.inIncognitoContext) {
         card.title = Kino.cardTitle(document.querySelector('h1')?.textContent || document.title);
-        const thumbnail = await Promise.race([
-          Kino.loadPoster(pagePoster()).then(Kino.thumbnail),
-          new Promise(resolve => setTimeout(resolve, 600, null))
-        ]);
+        card.poster = pagePoster();
         await Promise.race([
-          chrome.runtime.sendMessage({action:'visit', item:card, thumbnail}),
+          chrome.runtime.sendMessage({action:'visit', item:card}),
           new Promise(resolve => setTimeout(resolve, 900))
         ]);
       }
@@ -88,13 +115,12 @@
       host.removeAttribute('data-floating');
       if (actions.nextElementSibling !== host) actions.after(host);
     } else {
-      host.setAttribute('data-floating', '');
+      if (!host.hasAttribute('data-floating')) host.setAttribute('data-floating', '');
       if (host.parentNode !== document.body) document.body.append(host);
     }
   }
 
   let previous = '';
-  let onCard = false;
   let scheduled = false;
   function refresh() {
     if (scheduled) return;
@@ -102,12 +128,11 @@
     requestAnimationFrame(() => {
       scheduled = false;
       previous = location.pathname;
-      onCard = Boolean(Kino.parseLink(location.href));
       update();
     });
   }
   new MutationObserver(() => {
-    if (previous !== location.pathname || (onCard &&
+    if (previous !== location.pathname || (destination &&
         (!host.isConnected || host.hasAttribute('data-floating')))) refresh();
   }).observe(document.documentElement, {subtree:true, childList:true});
   window.navigation?.addEventListener('currententrychange', refresh);
@@ -116,27 +141,5 @@
   refresh();
 })();
 
-// Only this extension's own popup can request additional results.
-if (location.origin === 'https://www.kinopoisk.ru') {
-  chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html') ||
-        message?.type !== 'kinokino-more' || typeof message.query !== 'string' ||
-        !message.query.trim() || message.query.length > 150) return;
-    fetch('https://graphql.kinopoisk.ru/graphql/?operationName=SuggestSearchTop', {
-      method:'POST', credentials:'omit', referrerPolicy:'no-referrer', redirect:'error',
-      signal:AbortSignal.timeout(9000), cache:'no-store',
-      headers:{'Content-Type':'application/json', 'service-id':'25'},
-      body:JSON.stringify({operationName:'SuggestSearchTop', query:SEARCH_OPERATION,
-        variables:{keyword:message.query,limit:50,withUserData:false,seasonSubscriptionsSupported:true}})
-    }).then(async response => {
-      if (!response.ok) throw Error('HTTP ' + response.status);
-      const {data} = await response.json();
-      if (!Array.isArray(data?.suggest?.top?.movies)) throw Error('Missing results');
-      reply({items:Kino.suggestions(data)});
-    }).catch(() => reply({error:true}));
-    return true;
-  });
-}
-
-// Public search operation used by the Kinopoisk results page. User data is disabled.
+// Kinopoisk rejects smaller operations. Keep its approved query intact and user data disabled.
 const SEARCH_OPERATION = "query SuggestSearchTop($keyword: String!, $yandexCityId: Int, $limit: Int, $withUserData: Boolean!, $seasonSubscriptionsSupported: Boolean = false) { suggest(keyword: $keyword) { top(yandexCityId: $yandexCityId, limit: $limit) { topResult { global { ...SuggestSearchMovieItem ...SuggestSearchMovieItemUserData @include(if: $withUserData) ...SuggestSearchPersonItem ...SuggestSearchCinemaItem ...SuggestMovieListItem __typename } __typename } movies { movie { ...SuggestSearchMovieItem ...SuggestSearchMovieItemUserData @include(if: $withUserData) __typename } __typename } persons { person { ...SuggestSearchPersonItem __typename } __typename } cinemas { cinema { ...SuggestSearchCinemaItem __typename } __typename } movieLists { movieList { ...SuggestMovieListItem __typename } __typename } __typename } __typename } } fragment MoviePosterGallery on Movie { gallery { posters { vertical { avatarsUrl __typename } __typename } logos { rightholderForPoster { avatarsUrl __typename } __typename } __typename } __typename } fragment KpRatingValue on RatingValue { value isActive count __typename } fragment KpTicketOptionPurchasable on Movie { ticketOption { purchasable __typename } __typename } fragment MovieIsTicketsAvailable on Movie { ...KpTicketOptionPurchasable __typename } fragment SuggestSearchMovieItemReleases on Distribution { rusRelease: releases(types: [CINEMA], rerelease: false, countryId: 2, limit: 1) { items { date { date accuracy __typename } __typename } __typename } worldPremiere { incompleteDate { date accuracy __typename } __typename } allReleases: releases(limit: 1) { items { date { date accuracy __typename } __typename } __typename } __typename } fragment MovieRatingListsItem on MovieInList { movieListSlug position __typename } fragment PersonIncompleteDate on IncompleteDate { date accuracy __typename } fragment SuggestSearchMovieItem on Movie { id contentId title { russian original __typename } ...MoviePosterGallery countries { id name __typename } genres { id name __typename } cast: members(role: [ACTOR], limit: 3) { items { details person { name originalName __typename } __typename } __typename } directors: members(role: [DIRECTOR], limit: 1) { items { details person { name originalName __typename } __typename } __typename } url rating { kinopoisk { ...KpRatingValue __typename } plannedToWatch { ...KpRatingValue __typename } __typename } mainTrailer { id isEmbedded __typename } viewOption(context: {seasonSubscriptionsSupported: $seasonSubscriptionsSupported}) { buttonText originalButtonText isAvailableOnline: isWatchable(filter: {anyDevice: false, anyRegion: false}) purchasabilityStatus contentPackageToBuy { billingFeatureName __typename } subscriptionBadge { image { avatarsUrl __typename } __typename } type availabilityAnnounce { groupPeriodType announcePromise availabilityDate type __typename } __typename } ...MovieIsTicketsAvailable distribution { ...SuggestSearchMovieItemReleases __typename } ... on Film { productionYear duration isShortFilm ratingLists { top250 { ...MovieRatingListsItem __typename } __typename } __typename } ... on TvSeries { releaseYears { start end __typename } totalDuration ratingLists { top250 { ...MovieRatingListsItem __typename } __typename } __typename } ... on TvShow { releaseYears { start end __typename } totalDuration ratingLists { top250 { ...MovieRatingListsItem __typename } __typename } __typename } ... on MiniSeries { releaseYears { start end __typename } totalDuration ratingLists { top250 { ...MovieRatingListsItem __typename } __typename } __typename } ... on Video { productionYear duration isShortFilm __typename } __typename } fragment SuggestSearchMovieItemUserData on Movie { userData { watchStatuses { notInterested { value __typename } watched { value __typename } __typename } voting { value votedAt __typename } isPlannedToWatch __typename } __typename } fragment SuggestSearchPersonItem on Person { id name originalName dateOfBirth { ...PersonIncompleteDate __typename } dateOfDeath { ...PersonIncompleteDate __typename } age poster { avatarsUrl fallbackUrl __typename } roles: roles(isCareer: true, limit: 3) { items { role { title { russian __typename } __typename } __typename } __typename } __typename } fragment SuggestSearchCinemaItem on Cinema { id ctitle: title city { id name geoId __typename } address phones __typename } fragment SuggestMovieListItem on MovieListMeta { id cover { avatarsUrl __typename } coverBackground { avatarsUrl __typename } name url description movies(limit: 0) { total __typename } __typename } ";

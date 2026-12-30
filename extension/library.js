@@ -3,19 +3,15 @@ import './kino.js';
 // Library operations are applied in a single IndexedDB transaction, including reads
 // of the previous state. The separate thumbnail store never contains remote URLs.
 export const Library = (() => {
-  function key(item) {
-    if (!item || !Kino.target(item)) throw Error('Invalid card');
-    return item.type + '/' + item.id;
-  }
-
   function keys(state) {
-    return new Set([...(state?.favorites ?? []), ...(state?.history ?? [])].map(key));
+    return new Set([...(state?.favorites ?? []), ...(state?.history ?? [])].map(Kino.key));
   }
 
   function validThumbnail(value) {
     if (typeof value !== 'string' || value.length < 40 || value.length > 32768 || value.length % 4 ||
         !/^UklGR[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
     const header = atob(value.slice(0,40));
+    if (header.length < 30) return false;
     const bytes = new DataView(Uint8Array.from(header, c => c.charCodeAt(0)).buffer);
     const length = value.length * 3 / 4 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0);
     if (bytes.getUint32(4,true) + 8 !== length || header.slice(8,15) !== 'WEBPVP8') return false;
@@ -33,6 +29,21 @@ export const Library = (() => {
     if (typeof item.years === 'string' && /^\d{4}(?:–\d{4})?$/.test(item.years)) result.years = item.years;
     if (typeof item.rating === 'string' && /^(?:[0-9]\.\d|10\.0)$/.test(item.rating)) result.rating = item.rating;
     return result;
+  }
+
+  function fillDetails(state, source) {
+    const item = card(source);
+    const key = Kino.key(item);
+    let changed = false;
+    for (const list of [state?.favorites, state?.history]) {
+      const saved = list?.find(entry => Kino.key(entry) === key);
+      if (!saved) continue;
+      for (const field of Kino.missingFields(saved,item)) {
+        saved[field] = item[field];
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   function apply(state = {favorites:[], history:[]}, message, now = Date.now()) {
@@ -76,9 +87,10 @@ export const Library = (() => {
     const current = Kino.parseLink(sender.url);
     if (!current || !message.item || Kino.target(current) !== Kino.target(message.item)) return null;
     const visit = {action:'visit', item:{...current, title:Kino.cardTitle(message.item.title)}};
-    if (validThumbnail(message.thumbnail)) visit.thumbnail = message.thumbnail;
+    if (message.item.poster && Kino.posterUrl(message.item.poster) === message.item.poster)
+      visit.item.poster = message.item.poster;
     return {message:visit, popup:false};
   }
 
-  return {apply, authorize, key, keys, validThumbnail};
+  return {apply, authorize, fillDetails, keys, validThumbnail};
 })();

@@ -20,43 +20,87 @@ let privateWindow = Boolean(chrome.extension.inIncognitoContext);
 let ready = false;
 let opening = false;
 let savedSearch;
+let expansion;
 const queries = {search:'', favorites:'', history:''};
 const hints = {search:input.placeholder, favorites:'Найти в избранном', history:'Найти в истории'};
 const images = new WeakMap();
+const posterCache = new Map();
+let posterKeys = new Set();
 
-function posterFor(item) {
-  if (!images.has(item)) images.set(item, Kino.loadPoster(item.poster));
-  return images.get(item);
+function savedCards(item) {
+  return [matching(library.favorites, item), matching(library.history, item)].filter(Boolean);
+}
+
+function localPosters(items) {
+  const missing = items.filter(item => posterKeys.has(Kino.key(item)) && !posterCache.has(Kino.key(item)));
+  if (!missing.length) return;
+  const batch = chrome.runtime.sendMessage({action:'posters', items:missing}).then(result => result?.images);
+  for (const item of missing) {
+    const key = Kino.key(item);
+    const image = batch.then(async values => {
+      if (!values?.[key]) throw Error('Missing poster');
+      const bytes = Uint8Array.from(atob(values[key]), c => c.charCodeAt(0));
+      return createImageBitmap(new Blob([bytes], {type:'image/webp'}));
+    }).catch(() => { posterCache.delete(key); });
+    posterCache.set(key, image);
+  }
+  // Keep only a few pages of decoded images in the popup.
+  while (posterCache.size > 24) posterCache.delete(posterCache.keys().next().value);
 }
 
 async function localPoster(item, cover) {
-  try {
-    const {thumbnail} = await chrome.runtime.sendMessage({action:'poster', item});
-    if (!thumbnail || !cover.isConnected) return;
-    const bytes = Uint8Array.from(atob(thumbnail), c => c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes], {type:'image/webp'}));
-    const canvas = document.createElement('canvas');
-    canvas.width = 100;
-    canvas.height = 150;
-    canvas.getContext('2d').drawImage(bitmap, 0, 0, 100, 150);
-    bitmap.close();
-    cover.replaceChildren(canvas);
-  } catch { /* Leave the film or series icon if the local image cannot be read. */ }
+  const bitmap = await posterCache.get(Kino.key(item));
+  if (!bitmap || !cover.isConnected) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = 100;
+  canvas.height = 150;
+  canvas.getContext('2d').drawImage(bitmap, 0, 0);
+  cover.replaceChildren(canvas);
+}
+
+function posterReady(key) {
+  posterKeys.add(key);
+  const index = records.findIndex(item => Kino.key(item) === key);
+  const cover = list.children[index - page * pageSize]?.querySelector('.cover');
+  if (cover && !cover.querySelector('img, canvas')) {
+    localPosters([records[index]]);
+    localPoster(records[index], cover);
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (!privateWindow && sender.id === chrome.runtime.id && !sender.tab && message?.type === 'poster-ready')
+    posterReady(message.key);
+});
+
+async function backfill(item, thumbnail) {
+  const response = await chrome.runtime.sendMessage({action:'backfill', item, thumbnail}).catch(() => null);
+  if (response?.hasPoster) posterReady(Kino.key(item));
+  if (response?.updated) {
+    for (const saved of savedCards(item)) {
+      for (const field of Kino.missingFields(saved,item)) saved[field] = item[field];
+    }
+    if (view !== 'search') showLibrary(page);
+  }
 }
 
 async function renderPoster(item, cover) {
-  if (view !== 'search' || !item.poster) {
-    if (!privateWindow) await localPoster(item, cover);
-    return;
+  if (view !== 'search') return localPoster(item, cover);
+  const key = Kino.key(item);
+  if (!privateWindow && savedCards(item).some(saved => Kino.missingFields(saved,item).length)) backfill(item);
+  if (!item.poster) return localPoster(item, cover);
+  if (!images.has(item)) images.set(item, Kino.loadPoster(item.poster));
+  const image = await images.get(item);
+  if (!image) {
+    if (!privateWindow && cover.isConnected) localPosters([item]);
+    return localPoster(item, cover);
   }
-  const image = await posterFor(item);
-  if (!cover.isConnected) return;
-  if (image) cover.replaceChildren(image);
-  if (privateWindow || !(matching(library.favorites, item) || matching(library.history, item))) return;
-  if (!image) return localPoster(item, cover);
-  // Upgrade 1.3.0 cards only from an already displayed search result.
-  const thumbnail = Kino.thumbnail(image);
-  if (thumbnail) chrome.runtime.sendMessage({action:'backfill', item, thumbnail}).catch(() => {});
+  images.set(item, image);
+  if (cover.isConnected) cover.replaceChildren(image);
+  if (!privateWindow && savedCards(item).length && !posterKeys.has(key)) {
+    const thumbnail = Kino.thumbnail(image);
+    if (thumbnail) backfill(item, thumbnail);
+  }
 }
 
 function warn(text) {
@@ -66,29 +110,50 @@ function warn(text) {
 
 async function change(action, data = {}) {
   if (privateWindow) return false;
+  const item = data.item;
+  let timeout;
   try {
-    if ((action === 'save' || action === 'visit') && data.item.poster) {
-      data.thumbnail = await Promise.race([
-        posterFor(data.item).then(Kino.thumbnail),
-        new Promise(resolve => setTimeout(resolve, 750, null))
-      ]);
-    }
+    if ((action === 'save' || action === 'visit') && !posterKeys.has(Kino.key(item)))
+      data.thumbnail = Kino.thumbnail(images.get(item));
     const response = await Promise.race([
       chrome.runtime.sendMessage({action, ...data}),
-      new Promise(resolve => setTimeout(resolve, 2500))
+      new Promise(resolve => { timeout = setTimeout(resolve, 2500); })
     ]);
     if (!response?.state) throw Error('Storage unavailable');
     library = response.state;
-    warn('');
+    if (action === 'read') {
+      posterKeys = new Set(response.posterKeys);
+      posterCache.clear();
+      ready = true;
+      $('#retryLists').hidden = true;
+    } else {
+      if (response.hasPoster) posterReady(Kino.key(item));
+      if (action !== 'save') {
+        const kept = new Set([...library.favorites, ...library.history].map(Kino.key));
+        for (const key of posterKeys) if (!kept.has(key)) {
+          posterKeys.delete(key);
+          posterCache.delete(key);
+        }
+      }
+    }
+    if (ready) warn('');
     return true;
   } catch {
-    warn('Не удалось обновить списки. Откройте расширение ещё раз.');
+    ready = false;
+    $('#retryLists').hidden = false;
+    warn('Не удалось подтвердить состояние списков. Обновите их перед изменениями.');
+    if (action === 'visit') chrome.action.setBadgeText({text:'!'});
+    if (view !== 'search') showLibrary(0);
+    else refreshVisibleSaves();
     return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 function matching(items, item) {
-  return items.find(saved => saved.type === item.type && saved.id === item.id);
+  const key = Kino.key(item);
+  return items.find(saved => Kino.key(saved) === key);
 }
 
 function saveButton(item) {
@@ -123,6 +188,14 @@ function refreshVisibleSaves() {
 }
 
 function showLibrary(index) {
+  if (!ready) {
+    records = [];
+    canExpand = false;
+    display(0);
+    $('#historyTools').hidden = $('#confirmation').hidden = true;
+    statusText.textContent = '';
+    return;
+  }
   const query = input.value.trim().toLowerCase();
   const items = library[view];
   records = items.filter(item => !query || [item.title, item.id, item.years]
@@ -137,7 +210,7 @@ function showLibrary(index) {
 }
 
 function switchView(next) {
-  if (!ready || view === next) return;
+  if (privateWindow || view === next || (!ready && $('#retryLists').hidden)) return;
   queries[view] = input.value;
   if (view === 'search' && records.length) savedSearch = {records, page, canExpand};
   view = next;
@@ -172,7 +245,9 @@ function display(index) {
   selected = -1;
   list.replaceChildren();
   list.scrollTop = 0;
-  showResults(records.slice(page * pageSize, (page + 1) * pageSize));
+  const items = records.slice(page * pageSize, (page + 1) * pageSize);
+  if (!privateWindow) localPosters(items.filter(item => view !== 'search' || !item.poster));
+  showResults(items);
   updatePager();
 }
 
@@ -209,8 +284,12 @@ async function advance(openTab = false) {
   $('#openKP').hidden = true;
   updatePager();
   try {
-    const result = await getMore(query, controller.signal, openTab);
+    // A view change can hide the results while the tab finishes the same request.
+    if (!expansion || expansion.query !== query || openTab)
+      expansion = {query, result:getMore(query, controller.signal, openTab)};
+    const result = await expansion.result;
     if (request !== controller) return;
+    expansion = null;
     if (!result) {
       statusText.textContent = openTab ? 'Обновите вкладку Кинопоиска и нажмите «Далее».' :
         'Для следующих страниц нужна открытая вкладка Кинопоиска в этом окне.';
@@ -218,20 +297,19 @@ async function advance(openTab = false) {
       return;
     }
     if (!Array.isArray(result.items)) throw Error('No results page');
-    const seen = new Set(records.map(item => item.id));
-    for (const item of result.items) {
-      if (!seen.has(item.id) && Kino.target(item)) records.push(item);
-      seen.add(item.id);
-    }
+    const first = Kino.appendCards(records, result.items);
     canExpand = false;
-    const next = (page + 1) * pageSize;
-    if (records.length > next) display(page + 1);
-    else {
-      display(page);
-      statusText.textContent = 'Показаны все найденные карточки.';
+    if (records.length > first) {
+      display(Math.floor(first / pageSize));
+      if (first % pageSize) statusText.textContent = 'Добавлены новые карточки на этой странице.';
+    } else {
+      statusText.textContent = 'Больше подсказок нет.';
     }
   } catch {
-    if (request === controller) statusText.textContent = 'Не удалось загрузить страницу. Нажмите «Далее», чтобы повторить.';
+    if (request === controller) {
+      expansion = null;
+      statusText.textContent = 'Не удалось загрузить страницу. Нажмите «Далее», чтобы повторить.';
+    }
   } finally {
     if (request === controller) {
       request = null;
@@ -345,6 +423,7 @@ function refresh() {
   list.replaceChildren();
   $('footer').hidden = $('#retry').hidden = true;
   const query = input.value.trim();
+  if (view === 'search' && expansion?.query !== query) expansion = null;
   $('#clear').hidden = !input.value;
   $('#current').hidden = view !== 'search' || Boolean(query) || !currentItem;
   if (!$('#current').hidden && !privateWindow) $('#currentSave').replaceChildren(saveButton(currentItem));
@@ -367,10 +446,9 @@ function refresh() {
   if (link) {
     records = [matching(library.favorites, link) || matching(library.history, link) || link];
     display(0);
-  } else if (/:\/\/|^(?:\w+\.)?kinopoisk\.ru\b/i.test(query)) {
-    statusText.textContent = 'Нужна ссылка на фильм или сериал с Кинопоиска.';
-  } else if (query.length > 150) {
-    statusText.textContent = 'Введите название короче 150 символов.';
+  } else if (!Kino.isTitle(query)) {
+    statusText.textContent = query.length > 150 ? 'Введите название длиной до 150 символов.' :
+      'Нужна ссылка на фильм или сериал с Кинопоиска.';
   } else {
     statusText.textContent = 'Ищем на Кинопоиске…';
     timer = setTimeout(() => search(query), 350);
@@ -410,6 +488,14 @@ document.addEventListener('keydown', event => {
   }
 });
 $('#retry').onclick = refresh;
+$('#retryLists').onclick = async () => {
+  $('#retryLists').disabled = true;
+  if (await change('read')) {
+    if (view === 'search') refreshVisibleSaves();
+    else showLibrary(0);
+  }
+  $('#retryLists').disabled = false;
+};
 $('#clear').onclick = clearInput;
 input.oninput = refresh;
 $('form').onsubmit = event => {
@@ -437,7 +523,10 @@ async function init() {
     warn('В режиме инкогнито избранное и история отключены.');
   } else {
     await change('read');
-    ready = true;
+    if (ready && await chrome.action.getBadgeText({}) === '!') {
+      warn('Не удалось подтвердить запись в историю. Проверьте последние открытия.');
+      await chrome.action.setBadgeText({text:''});
+    }
   }
   currentItem = Kino.parseLink(currentTab?.url);
   if (currentItem) {
@@ -448,6 +537,10 @@ async function init() {
     }, {frameId:0}).then(result => {
       item.poster = Kino.posterUrl(result?.poster);
     }).catch(() => {});
+  }
+  if (view === 'search' && input.value.trim()) {
+    if (records.length) display(page);
+    return;
   }
   refresh();
 }

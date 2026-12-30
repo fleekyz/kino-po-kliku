@@ -5,9 +5,19 @@ import {setTimeout as delay} from 'node:timers/promises';
 const item = 'eooibphinbknjaippljhcgppokckiiap';
 const base = 'https://chromewebstore.googleapis.com';
 
+function versionParts(version) {
+  if (typeof version !== 'string' || !/^\d{1,5}(\.\d{1,5}){0,3}$/.test(version))
+    throw Error('Не удалось определить версию пакета.');
+  const parts = version.split('.').map(Number);
+  if (parts.join('.') !== version || parts.some(n => n > 65535) || !parts.some(Boolean))
+    throw Error('Некорректная версия пакета.');
+  return parts;
+}
+
 export async function uploadDraft({token, publisher, version, zip}, send = fetch, wait = delay) {
   if (!token || !/^[a-zA-Z0-9_-]{1,128}$/.test(publisher || '') || !/^\d+\.\d+\.\d+$/.test(version))
     throw Error('Проверьте параметры подключения и версию.');
+  const next = versionParts(version);
   const path = '/v2/publishers/' + publisher + '/items/' + item;
   async function call(upload = false) {
     const url = base + (upload ? '/upload' + path + ':upload' : path + ':fetchStatus');
@@ -23,15 +33,21 @@ export async function uploadDraft({token, publisher, version, zip}, send = fetch
 
   const busy = state => ['IN_PROGRESS','UPLOAD_IN_PROGRESS'].includes(state);
   const status = await call();
-  if (status.submittedItemRevisionStatus || busy(status.lastAsyncUploadState))
+  const submitted = status.submittedItemRevisionStatus;
+  if ((submitted && !['REJECTED','CANCELLED'].includes(submitted.state)) || busy(status.lastAsyncUploadState))
     throw Error('В Google уже есть заявка или идёт загрузка. Проверьте статус в кабинете.');
   if (!status.publishedItemRevisionStatus)
     throw Error('Сначала завершите первую публикацию вручную в кабинете.');
   const published = status.publishedItemRevisionStatus.distributionChannels ?? [];
-  if (published.some(channel => channel.crxVersion === version))
-    throw Error('Эта версия уже опубликована.');
+  if (!Array.isArray(published) || !published.length) throw Error('Нет сведений об опубликованной версии.');
+  for (const channel of published) {
+    const current = versionParts(channel.crxVersion);
+    const difference = [0,1,2,3].map(i => (next[i] ?? 0) - (current[i] ?? 0)).find(Boolean);
+    if (!(difference > 0)) throw Error('Нужна версия выше опубликованной.');
+  }
   const result = await call(true);
-  if (result.crxVersion && result.crxVersion !== version) throw Error('Версия ответа не совпадает с версией пакета.');
+  if ((!busy(result.uploadState) || result.crxVersion) && result.crxVersion !== version)
+    throw Error('Версия ответа не совпадает с версией пакета.');
   let state = result.uploadState;
   for (let i=0; busy(state) && i<15; i++) {
     await wait(4000);

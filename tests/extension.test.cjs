@@ -10,6 +10,63 @@ const load = fetch => vm.runInNewContext(read('kino.js') + '\nKino;', { URL, fet
 const Kino = load();
 const manifest = JSON.parse(read('manifest.json'));
 
+test('Protocol-relative card links discard private parameters locally', () => {
+  const link = Kino.parseLink('//www.kinopoisk.ru/series/1381125/?test=1#cast');
+  assert.equal(Kino.target(link), 'https://www.kinokino.vip/series/1381125/');
+});
+
+test('Likely addresses and URIs cannot reach title search', async () => {
+  let calls = 0;
+  const client = load(() => { calls++; });
+  for (const value of ['//www.kinopoisk.ru/film/3/?test=1','https://example.org','example.org/share?code=DEMO',
+    'mailto:test@example.org','test@example.org','tel:123','localhost:3000/secret','привет.рф/a',
+    '127.0.0.1/x','[::1]:8000','ftp://test.org','kinopoisk.ru/name/7/','data:text/plain,x','tg:resolve','']) {
+    await assert.rejects(client.search(value));
+  }
+  assert.equal(calls,0);
+});
+
+test('Movie titles with punctuation still work', () => {
+  for (const title of ['Дюна: Часть вторая','Mission: Impossible','1+1','9 1/2 недель','Мистер и миссис Смит'])
+    assert.ok(Kino.isTitle(title),title);
+});
+
+test('Search normalizes numeric IDs and distinguishes film from series', () => {
+  const first = {id:7,__typename:'Film',title:{original:'Movie'}};
+  const movies = [first,{...first,id:'7'},{...first,__typename:'TvSeries'}].map(movie=>({movie}));
+  const records = Kino.suggestions({suggest:{top:{movies}}});
+  assert.deepEqual(Array.from(records,Kino.key),['film/7','series/7']);
+  const firstNew = Kino.appendCards(records,[{type:'series',id:7},null,{type:'film',id:8}]);
+  assert.equal(firstNew,2);
+  assert.equal(records[2].id,'8');
+});
+
+test('Search fills only missing fields without changing history order or timestamps', async () => {
+  const {Library} = await import('../extension/library.js');
+  const item = {id:'7',type:'film'};
+  const state = Library.apply(undefined,{action:'save',item});
+  Library.apply(state,{action:'visit',item},123);
+  state.favorites[0].title = 'Избранное';
+  const card = {...item,title:'Фильм',years:'2022',rating:'7.1',poster:'ignored'};
+  assert.equal(Library.fillDetails(state,card),true);
+  assert.equal(state.favorites[0].title,'Избранное');
+  assert.deepEqual(state.history[0],{...item,title:'Фильм',years:'2022',rating:'7.1',time:123});
+  assert.equal(Library.fillDetails(state,card),false);
+  assert.equal(Library.fillDetails(state,{...card,id:'8'}),false);
+});
+
+test('A padded, truncated WebP header cannot throw', async () => {
+  const {Library} = await import('../extension/library.js');
+  for (const length of [28,29]) {
+    const header = Buffer.alloc(length);
+    header.write('RIFF');
+    header.writeUInt32LE(length-8,4);
+    header.write('WEBPVP8 ',8);
+    header.writeUInt16LE(100,26);
+    assert.equal(Library.validThumbnail(header.toString('base64')),false);
+  }
+});
+
 test('Manifest V3, browser permissions and package contents', () => {
   assert.equal(manifest.manifest_version, 3);
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
@@ -161,7 +218,7 @@ test('Only popup manages lists, page may report only its own card, incognito is 
   const visit = {action:'visit',item:{type:'film',id:'25',title:'Фильм — Кинопоиск',extra:'ignore'}};
   const authorize = (message,sender) => Library.authorize(message,sender,runtime);
   assert.deepEqual(authorize(visit,page),{popup:false,message:{action:'visit',item:{type:'film',id:'25',title:'Фильм'}}});
-  for (const action of ['read','clear','save','unsave','forget','poster','backfill']) {
+  for (const action of ['read','clear','save','unsave','forget','posters','backfill']) {
     assert.equal(authorize({action},page),null);
     assert.ok(authorize({action},popup).popup);
   }
@@ -171,4 +228,7 @@ test('Only popup manages lists, page may report only its own card, incognito is 
     assert.equal(authorize(visit,{...page,...override}),null);
   }
   assert.equal(authorize({action:'read'},{...popup,tab:{incognito:true}}),null);
+  for (const poster of ['https://example.org/get-kinopoisk-image/1/img/100x150','http://localhost/']) {
+    assert.equal(authorize({...visit,item:{...visit.item,poster}},page).message.item.poster,undefined);
+  }
 });
