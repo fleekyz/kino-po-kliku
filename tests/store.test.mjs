@@ -1,20 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {uploadDraft} from '../.github/store.mjs';
+import {runStore} from '../.github/store.mjs';
 
 const itemId = 'eooibphinbknjaippljhcgppokckiiap';
-const options = {token:'test', publisher:'test-id', version:'1.3.0', zip:Buffer.from('test')};
+const options = {token:'test', publisher:'test-id', version:'1.3.0', zip:Buffer.from('test'),mode:'draft'};
 const published = {publishedItemRevisionStatus:{distributionChannels:[{crxVersion:'1.2.0'}]}};
 const status = 'https://chromewebstore.googleapis.com/v2/publishers/test-id/items/'+itemId+':fetchStatus';
 const upload = 'https://chromewebstore.googleapis.com/upload/v2/publishers/test-id/items/'+itemId+':upload';
-function simulate(...responses) {
+const publish = status.replace(':fetchStatus',':publish');
+const simulate = (...responses) => run('draft',...responses);
+function run(mode,...responses) {
   const calls = [];
-  const result = uploadDraft(options, async (url, request) => {
+  const result = runStore({...options,mode}, async (url, request) => {
     calls.push(url);
     assert.equal(request.redirect,'error');
     assert.equal(request.headers.Authorization,'Bearer test');
-    assert.equal(request.method,url === upload ? 'POST' : 'GET');
-    assert.equal(request.body,url === upload ? options.zip : undefined);
+    assert.equal(request.method,url === status ? 'GET' : 'POST');
+    if (url === publish) {
+      assert.equal(request.headers['Content-Type'],'application/json');
+      assert.deepEqual(JSON.parse(request.body),{publishType:'DEFAULT_PUBLISH',skipReview:false});
+    } else assert.equal(request.body,url === upload ? options.zip : undefined);
     const response = responses.shift();
     assert.ok(response);
     return {ok:!response.status, status:response.status, json:async()=>({itemId,...response})};
@@ -82,6 +87,43 @@ test('Every published channel must have a known and strictly lower numeric versi
 
 test('Invalid versions are rejected before contacting the store', async () => {
   for (const version of ['01.3.2','1.65536.0','0.0.0']) {
-    await assert.rejects(uploadDraft({...options,version}, () => assert.fail('Unexpected request')), /версия пакета/);
+    await assert.rejects(runStore({...options,version}, () => assert.fail('Unexpected request')), /версия пакета/);
+  }
+});
+
+test('Access check only reads the existing item, even during review', async () => {
+  const {result,calls} = run('check',{...published,submittedItemRevisionStatus:{state:'PENDING_REVIEW'}});
+  await result;
+  assert.deepEqual(calls,[status]);
+});
+
+test('Only release mode submits the verified package for review and automatic publication', async () => {
+  const {result,calls} = run('release',published,{uploadState:'SUCCEEDED',crxVersion:options.version},
+    {state:'PENDING_REVIEW'});
+  assert.match(await result,/PENDING_REVIEW/);
+  assert.deepEqual(calls,[status,upload,publish]);
+});
+
+test('Release waits for the async upload to finish before publishing once', async () => {
+  const {result,calls} = run('release',published,{uploadState:'IN_PROGRESS'},
+    {lastAsyncUploadState:'SUCCEEDED'},{state:'PUBLISHED'});
+  await result;
+  assert.deepEqual(calls,[status,upload,status,publish]);
+});
+
+test('Invalid mode, active review or failed upload cannot publish', async () => {
+  for (const attempt of [run('invalid'), run('release',{...published,submittedItemRevisionStatus:{state:'STAGED'}}),
+    run('release',published,{uploadState:'SUCCEEDED',crxVersion:'1.2.0'}),
+    run('release',published,{uploadState:'IN_PROGRESS'},{lastAsyncUploadState:'FAILED'})]) {
+    await assert.rejects(attempt.result);
+    assert.ok(!attempt.calls.includes(publish));
+  }
+});
+
+test('An unexpected review status or API failure never retries a submission', async () => {
+  for (const response of [{status:403},{state:'REJECTED'},{state:'STAGED'},{itemId:'other'},{}]) {
+    const {result,calls} = run('release',published,{uploadState:'SUCCEEDED',crxVersion:options.version},response);
+    await assert.rejects(result);
+    assert.deepEqual(calls,[status,upload,publish]);
   }
 });

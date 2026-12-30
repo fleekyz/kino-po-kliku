@@ -14,18 +14,26 @@ function versionParts(version) {
   return parts;
 }
 
-export async function uploadDraft({token, publisher, version, zip}, send = fetch, wait = delay) {
+export async function runStore({token, publisher, version, zip, mode}, send = fetch, wait = delay) {
+  if (!['check','draft','release'].includes(mode)) throw Error('Неизвестный режим.');
   if (!token || !/^[a-zA-Z0-9_-]{1,128}$/.test(publisher || '') || !/^\d+\.\d+\.\d+$/.test(version))
     throw Error('Проверьте параметры подключения и версию.');
   const next = versionParts(version);
   const path = '/v2/publishers/' + publisher + '/items/' + item;
-  async function call(upload = false) {
-    const url = base + (upload ? '/upload' + path + ':upload' : path + ':fetchStatus');
+  async function call(method = 'fetchStatus') {
+    const url = base + (method === 'upload' ? '/upload' : '') + path + ':' + method;
     const headers = {Authorization:'Bearer ' + token};
-    if (upload) headers['Content-Type'] = 'application/zip';
-    const response = await send(url, {method:upload ? 'POST' : 'GET', headers,
-      body:upload ? zip : undefined, redirect:'error', signal:AbortSignal.timeout(30000)});
-    if (!response.ok) throw Error('Chrome Web Store API, HTTP ' + response.status + '. Проверьте доступ и состояние карточки.');
+    let body;
+    if (method === 'upload') {
+      headers['Content-Type'] = 'application/zip';
+      body = zip;
+    } else if (method === 'publish') {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify({publishType:'DEFAULT_PUBLISH',skipReview:false});
+    }
+    const response = await send(url, {method:body ? 'POST' : 'GET', headers, body,
+      redirect:'error', signal:AbortSignal.timeout(30000)});
+    if (!response.ok) throw Error('Chrome Web Store API '+method+', HTTP ' + response.status + '. Проверьте доступ и состояние карточки.');
     const result = await response.json();
     if (result.itemId !== item) throw Error('Google вернул другой идентификатор расширения.');
     return result;
@@ -33,6 +41,8 @@ export async function uploadDraft({token, publisher, version, zip}, send = fetch
 
   const busy = state => ['IN_PROGRESS','UPLOAD_IN_PROGRESS'].includes(state);
   const status = await call();
+  if (mode === 'check') return 'Доступ к карточке подтверждён. Изменений нет.';
+  if (!zip?.length) throw Error('Пустой архив.');
   const submitted = status.submittedItemRevisionStatus;
   if ((submitted && !['REJECTED','CANCELLED'].includes(submitted.state)) || busy(status.lastAsyncUploadState))
     throw Error('В Google уже есть заявка или идёт загрузка. Проверьте статус в кабинете.');
@@ -45,7 +55,7 @@ export async function uploadDraft({token, publisher, version, zip}, send = fetch
     const difference = [0,1,2,3].map(i => (next[i] ?? 0) - (current[i] ?? 0)).find(Boolean);
     if (!(difference > 0)) throw Error('Нужна версия выше опубликованной.');
   }
-  const result = await call(true);
+  const result = await call('upload');
   if ((!busy(result.uploadState) || result.crxVersion) && result.crxVersion !== version)
     throw Error('Версия ответа не совпадает с версией пакета.');
   let state = result.uploadState;
@@ -55,10 +65,15 @@ export async function uploadDraft({token, publisher, version, zip}, send = fetch
   }
   if (!['SUCCEEDED','UPLOAD_SUCCEEDED'].includes(state))
     throw Error('Загрузка не подтверждена. Проверьте черновик в кабинете перед повторной попыткой.');
+  if (mode === 'draft') return 'Загружен черновик ' + version + '. Заявка на проверку не отправлялась.';
+  const submission = await call('publish');
+  if (!['PENDING_REVIEW','PUBLISHED','PUBLISHED_TO_TESTERS'].includes(submission.state))
+    throw Error('Отправка не подтверждена. Проверьте состояние заявки в кабинете.');
+  return 'Версия ' + version + ' отправлена. Статус Google — ' + submission.state;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const {ACCESS_TOKEN:token, PUBLISHER:publisher, VERSION:version} = process.env;
-  await uploadDraft({token, publisher, version, zip:await readFile('dist/package.zip')});
-  console.log('Загружен черновик ' + version + '. Заявка на проверку не отправлялась.');
+  const {ACCESS_TOKEN:token, PUBLISHER:publisher, VERSION:version, MODE:mode} = process.env;
+  const zip = mode === 'check' ? undefined : await readFile('dist/package.zip');
+  console.log(await runStore({token, publisher, version, mode, zip}));
 }
