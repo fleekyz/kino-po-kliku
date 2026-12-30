@@ -22,6 +22,42 @@ let opening = false;
 let savedSearch;
 const queries = {search:'', favorites:'', history:''};
 const hints = {search:input.placeholder, favorites:'Найти в избранном', history:'Найти в истории'};
+const images = new WeakMap();
+
+function posterFor(item) {
+  if (!images.has(item)) images.set(item, Kino.loadPoster(item.poster));
+  return images.get(item);
+}
+
+async function localPoster(item, cover) {
+  try {
+    const {thumbnail} = await chrome.runtime.sendMessage({action:'poster', item});
+    if (!thumbnail || !cover.isConnected) return;
+    const bytes = Uint8Array.from(atob(thumbnail), c => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], {type:'image/webp'}));
+    const canvas = document.createElement('canvas');
+    canvas.width = 100;
+    canvas.height = 150;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, 100, 150);
+    bitmap.close();
+    cover.replaceChildren(canvas);
+  } catch { /* Leave the film or series icon if the local image cannot be read. */ }
+}
+
+async function renderPoster(item, cover) {
+  if (view !== 'search' || !item.poster) {
+    if (!privateWindow) await localPoster(item, cover);
+    return;
+  }
+  const image = await posterFor(item);
+  if (!cover.isConnected) return;
+  if (image) cover.replaceChildren(image);
+  if (privateWindow || !(matching(library.favorites, item) || matching(library.history, item))) return;
+  if (!image) return localPoster(item, cover);
+  // Upgrade 1.3.0 cards only from an already displayed search result.
+  const thumbnail = Kino.thumbnail(image);
+  if (thumbnail) chrome.runtime.sendMessage({action:'backfill', item, thumbnail}).catch(() => {});
+}
 
 function warn(text) {
   $('#warning').textContent = text;
@@ -31,6 +67,12 @@ function warn(text) {
 async function change(action, data = {}) {
   if (privateWindow) return false;
   try {
+    if ((action === 'save' || action === 'visit') && data.item.poster) {
+      data.thumbnail = await Promise.race([
+        posterFor(data.item).then(Kino.thumbnail),
+        new Promise(resolve => setTimeout(resolve, 750, null))
+      ]);
+    }
     const response = await Promise.race([
       chrome.runtime.sendMessage({action, ...data}),
       new Promise(resolve => setTimeout(resolve, 2500))
@@ -242,15 +284,7 @@ function showResults(items) {
     open.className = 'open';
     const cover = span('cover ' + item.type, '');
     cover.append($('#' + item.type + 'Icon').content.cloneNode(true));
-    if (item.poster) {
-      const poster = new Image();
-      poster.alt = '';
-      // Only anonymous cross-origin images. Keep the placeholder on errors.
-      poster.crossOrigin = 'anonymous';
-      poster.referrerPolicy = 'no-referrer';
-      poster.onload = () => cover.replaceChildren(poster);
-      poster.src = item.poster;
-    }
+    renderPoster(item, cover);
     const details = span('details', '');
     const kind = item.type === 'series' ? 'Сериал' : 'Фильм';
     const meta = [kind, view === 'history' ? visitDate(item.time) : item.years].filter(Boolean).join('  ·  ');
@@ -408,6 +442,12 @@ async function init() {
   currentItem = Kino.parseLink(currentTab?.url);
   if (currentItem) {
     currentItem.title = Kino.cardTitle(currentTab.title);
+    const item = currentItem;
+    if (!privateWindow) chrome.tabs.sendMessage(currentTab.id, {
+      type:'kinokino-poster', target:Kino.target(item)
+    }, {frameId:0}).then(result => {
+      item.poster = Kino.posterUrl(result?.poster);
+    }).catch(() => {});
   }
   refresh();
 }

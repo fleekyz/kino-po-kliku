@@ -51,6 +51,54 @@ test('Search lists remove duplicate entries, preserve series and restrict poster
   assert.equal(items[1].years,'2020–2021');
 });
 
+test('Poster loading accepts only normalized thumbnails on the configured host', async () => {
+  const url = 'https://avatars.mds.yandex.net/get-kinopoisk-image/12/title-id/100x150';
+  assert.equal(Kino.posterUrl('//avatars.mds.yandex.net/get-kinopoisk-image/12/title-id/600x900'),url);
+  assert.equal(Kino.posterUrl(url),url);
+  for (const bad of [url+'?id=1',url+'#test',url.replace('yandex.net','example.com'),
+    url.replace('/100x150','/original'),url.replace('https:','http:'),'data:image/svg+xml,test']) {
+    assert.equal(await Kino.loadPoster(bad),null);
+  }
+  assert.equal(Kino.thumbnail(null),null);
+});
+
+test('A thumbnail is shared across lists until the last reference is removed', async () => {
+  const {Library} = await import('../extension/library.js');
+  const item = {id:25,type:'series'};
+  const state = Library.apply(undefined,{action:'save',item});
+  Library.apply(state,{action:'visit',item});
+  assert.deepEqual([...Library.keys(state)],['series/25']);
+  Library.apply(state,{action:'visit',item:{type:'film',id:25}});
+  assert.deepEqual([...Library.keys(state)],['series/25','film/25']);
+  Library.apply(state,{action:'clear'});
+  assert.deepEqual([...Library.keys(state)],['series/25']);
+  Library.apply(state,{action:'unsave',item});
+  assert.equal(Library.keys(state).size,0);
+});
+
+test('WebP header checks allow 100x150 Chrome thumbnails and reject oversized or animated data', async () => {
+  const {Library} = await import('../extension/library.js');
+  const header = Buffer.alloc(40);
+  header.write('RIFF');
+  header.writeUInt32LE(header.length-8,4);
+  header.write('WEBPVP8 ',8);
+  header.writeUInt16LE(100,26);
+  header.writeUInt16LE(150,28);
+  assert.ok(Library.validThumbnail(header.toString('base64')));
+  header.write('X',15);
+  header.writeUInt32LE(10,16);
+  header.writeUIntLE(99,24,3);
+  header.writeUIntLE(149,27,3);
+  assert.ok(Library.validThumbnail(header.toString('base64')));
+  header[20] = 2;
+  assert.equal(Library.validThumbnail(header.toString('base64')),false);
+  header[20] = 0;
+  header[24] = 50;
+  for (const bad of [header.toString('base64'), null, 'UklGR', 'A'.repeat(33000), 'https://example.com/']) {
+    assert.equal(Library.validThumbnail(bad),false);
+  }
+});
+
 test('Anonymous title search uses only the configured endpoint', async () => {
   const client = load(async (url, options) => {
     assert.equal(url.origin,'https://www.kinopoisk.ru');
@@ -63,7 +111,7 @@ test('Anonymous title search uses only the configured endpoint', async () => {
   });
   assert.equal((await client.search('Тест & кино')).length,0);
   assert.match(read('page.js'),/credentials:\s*'omit'/);
-  assert.match(read('popup.js'),/crossOrigin\s*=\s*'anonymous'/);
+  assert.match(read('kino.js'),/crossOrigin\s*=\s*'anonymous'/);
 });
 
 test('Favorites survive history deletion and contain only card details', async () => {
@@ -112,7 +160,7 @@ test('Only popup manages lists, page may report only its own card, incognito is 
   const visit = {action:'visit',item:{type:'film',id:'25',title:'Фильм — Кинопоиск',extra:'ignore'}};
   const authorize = (message,sender) => Library.authorize(message,sender,runtime);
   assert.deepEqual(authorize(visit,page),{popup:false,message:{action:'visit',item:{type:'film',id:'25',title:'Фильм'}}});
-  for (const action of ['read','clear','save','unsave','forget']) {
+  for (const action of ['read','clear','save','unsave','forget','poster','backfill']) {
     assert.equal(authorize({action},page),null);
     assert.ok(authorize({action},popup).popup);
   }

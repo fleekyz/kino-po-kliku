@@ -25,6 +25,25 @@
   button.textContent = 'Открыть на KinoKino';
   shadow.append(css, button);
   let destination = null;
+  function pagePoster() {
+    const candidates = [
+      document.querySelector('img[class*="poster" i][src*="/get-kinopoisk-image/"]')?.src,
+      document.querySelector('[class*="poster" i] img[src*="/get-kinopoisk-image/"]')?.src,
+      document.querySelector('meta[property="og:image"]')?.content,
+      document.querySelector('link[rel="image_src"]')?.href
+    ];
+    for (const candidate of candidates) {
+      if (!/^(?:https:)?\/\/avatars\.mds\.yandex\.net\//.test(candidate)) continue;
+      const url = Kino.posterUrl(candidate);
+      if (url) return url;
+    }
+    return null;
+  }
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html') ||
+        message?.type !== 'kinokino-poster' || !destination || message.target !== destination) return;
+    reply({poster:pagePoster()});
+  });
   button.addEventListener('click', async event => {
     event.stopImmediatePropagation();
     if (!event.isTrusted || event.defaultPrevented || !host.isConnected) return;
@@ -35,8 +54,12 @@
     try {
       if (!chrome.extension.inIncognitoContext) {
         card.title = Kino.cardTitle(document.querySelector('h1')?.textContent || document.title);
+        const thumbnail = await Promise.race([
+          Kino.loadPoster(pagePoster()).then(Kino.thumbnail),
+          new Promise(resolve => setTimeout(resolve, 600, null))
+        ]);
         await Promise.race([
-          chrome.runtime.sendMessage({action:'visit', item:card}),
+          chrome.runtime.sendMessage({action:'visit', item:card, thumbnail}),
           new Promise(resolve => setTimeout(resolve, 900))
         ]);
       }

@@ -52,7 +52,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
          color: #c8c0f1; background: linear-gradient(145deg,#443c60,#262334); border-radius: 5px; overflow: hidden }
 .cover.series { color: #a7d8d1; background: linear-gradient(145deg,#2c4d4c,#1c3031) }
 .cover svg { stroke-width: 1.6 }
-.cover img { display: block; width: 100%; height: 57px; object-fit: cover }
+.cover img, .cover canvas { display: block; width: 100%; height: 57px; object-fit: cover }
 .details { flex: 1; min-width: 0 }
 .title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
          font-size: 15px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere }

@@ -1,8 +1,31 @@
 import './kino.js';
 
 // Library operations are applied in a single IndexedDB transaction, including reads
-// of the previous state. No query, original URL or remote image is persisted.
+// of the previous state. The separate thumbnail store never contains remote URLs.
 export const Library = (() => {
+  function key(item) {
+    if (!item || !Kino.target(item)) throw Error('Invalid card');
+    return item.type + '/' + item.id;
+  }
+
+  function keys(state) {
+    return new Set([...(state?.favorites ?? []), ...(state?.history ?? [])].map(key));
+  }
+
+  function validThumbnail(value) {
+    if (typeof value !== 'string' || value.length < 40 || value.length > 32768 || value.length % 4 ||
+        !/^UklGR[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
+    const header = atob(value.slice(0,40));
+    const bytes = new DataView(Uint8Array.from(header, c => c.charCodeAt(0)).buffer);
+    const length = value.length * 3 / 4 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0);
+    if (bytes.getUint32(4,true) + 8 !== length || header.slice(8,15) !== 'WEBPVP8') return false;
+    // Chrome can emit plain VP8 or VP8X with a colour profile.
+    if (header[15] === 'X') return bytes.getUint32(16,true) === 10 &&
+      (bytes.getUint8(20) & 2) === 0 && (bytes.getUint32(24,true) & 0xffffff) === 99 &&
+      (bytes.getUint32(26,true) >>> 8) === 149;
+    return header[15] === ' ' && bytes.getUint16(26,true) === 100 && bytes.getUint16(28,true) === 150;
+  }
+
   function card(item) {
     if (!item || !Kino.target(item)) throw Error('Invalid card');
     const result = {type:item.type, id:String(item.id)};
@@ -52,8 +75,10 @@ export const Library = (() => {
         !/^https:\/\/(?:www\.)?kinopoisk\.ru\//.test(sender.url)) return null;
     const current = Kino.parseLink(sender.url);
     if (!current || !message.item || Kino.target(current) !== Kino.target(message.item)) return null;
-    return {message:{action:'visit', item:{...current, title:Kino.cardTitle(message.item.title)}}, popup:false};
+    const visit = {action:'visit', item:{...current, title:Kino.cardTitle(message.item.title)}};
+    if (validThumbnail(message.thumbnail)) visit.thumbnail = message.thumbnail;
+    return {message:visit, popup:false};
   }
 
-  return {apply, authorize};
+  return {apply, authorize, key, keys, validThumbnail};
 })();

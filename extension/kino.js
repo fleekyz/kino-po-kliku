@@ -22,8 +22,34 @@ globalThis.Kino = (() => {
   function posterUrl(value) {
     // Take only the image identifier. Never use a host or query supplied by search results.
     if (typeof value !== 'string' || value.length > 512) return null;
-    const match = value.match(/^(?:https:)?\/\/[a-z0-9.-]+(\/get-kinopoisk-image\/\d{1,15}\/[a-zA-Z0-9_-]{1,128})\/?$/);
+    const match = value.match(/^(?:https:)?\/\/[a-z0-9.-]+(\/get-kinopoisk-image\/\d{1,15}\/[a-zA-Z0-9_-]{1,128})(?:\/[a-zA-Z0-9_-]{1,32})?\/?$/);
     return match ? 'https://avatars.mds.yandex.net' + match[1] + '/100x150' : null;
+  }
+
+  function loadPoster(url) {
+    // Both the popup and the isolated page button use the same fixed image origin.
+    return new Promise(resolve => {
+      if (!url || posterUrl(url) !== url) return resolve(null);
+      const image = new Image();
+      image.alt = '';
+      image.crossOrigin = 'anonymous';
+      image.referrerPolicy = 'no-referrer';
+      image.onload = () => resolve(image);
+      image.onerror = () => resolve(null);
+      image.src = url;
+    });
+  }
+
+  function thumbnail(image) {
+    if (!image?.naturalWidth || !image.naturalHeight) return null;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 100;
+      canvas.height = 150;
+      canvas.getContext('2d').drawImage(image, 0, 0, 100, 150);
+      const data = canvas.toDataURL('image/webp', 0.85);
+      return data.startsWith('data:image/webp;base64,') ? data.split(',')[1] : null;
+    } catch { return null; }
   }
 
   function suggestions(json) {
@@ -76,5 +102,5 @@ globalThis.Kino = (() => {
       .replace(/\s+/g,' ').trim().slice(0,200);
   }
 
-  return {parseLink, target, suggestions, search, cardTitle};
+  return {parseLink, target, suggestions, search, cardTitle, posterUrl, loadPoster, thumbnail};
 })();
