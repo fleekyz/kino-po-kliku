@@ -13,6 +13,11 @@ const send = message => p.evaluate(m=>chrome.runtime.sendMessage(m),message);
 const state = async () => (await send({action:'read'})).state;
 const render = (count,selector='.result') =>
   p.waitForFunction(([n,s])=>document.querySelectorAll(s).length===n,[count,selector]);
+const thumbnail = () => p.evaluate(()=>{
+  const canvas=document.createElement('canvas');
+  canvas.width=100; canvas.height=150;
+  return canvas.toDataURL('image/webp').split(',')[1];
+});
 
 async function load() {
   await p.goto(url);
@@ -73,6 +78,21 @@ test('Upgrades old lists and fills a title without a poster while offline', asyn
   await send({action:'unsave',item:card});
 });
 
+test('Popup follows color changes without reloading or clearing the search', async () => {
+  await p.fill('input','kinopoisk.ru/film/7/');
+  for (const [colorScheme,background,accent] of [
+    ['dark','rgb(23, 23, 27)','rgb(197, 246, 91)'],
+    ['light','rgb(255, 255, 255)','rgb(56, 104, 0)']
+  ]) {
+    await p.emulateMedia({colorScheme});
+    assert.equal(await p.evaluate(()=>getComputedStyle(document.body).backgroundColor),background);
+    assert.equal(await p.locator('#sections [aria-pressed=true]').evaluate(el=>getComputedStyle(el).color),accent);
+    assert.equal(await p.locator('input').inputValue(),'kinopoisk.ru/film/7/');
+    assert.ok(await p.isVisible('.result'));
+  }
+  await p.emulateMedia({colorScheme:null});
+});
+
 test('A stalled image never delays the save message, even on immediate popup close', async () => {
   await p.evaluate(({card,poster})=>{
     Kino.loadPoster=()=>new Promise(()=>{});
@@ -89,11 +109,7 @@ test('A stalled image never delays the save message, even on immediate popup clo
 });
 
 test('Posters are batched, cached, shared and removed only with the last reference', async () => {
-  const data = await p.evaluate(()=>{
-    const canvas = document.createElement('canvas');
-    canvas.width=100; canvas.height=150;
-    return canvas.toDataURL('image/webp').split(',')[1];
-  });
+  const data = await thumbnail();
   for (let id=1; id<=4; id++) await send({action:'save',item:{type:'film',id,title:'Кино '+id},thumbnail:data});
   await send({action:'visit',item:{type:'film',id:1}});
   await load();
@@ -135,19 +151,96 @@ for (const initial of [2,4]) {
   });
 }
 
-test('Storage errors show a retry instead of an empty list', async () => {
+async function failRead() {
   await p.evaluate(async()=>{
     const original=chrome.runtime.sendMessage;
     chrome.runtime.sendMessage=async()=>({ok:false});
     await change('read');
     chrome.runtime.sendMessage=original;
   });
+}
+
+test('Storage errors show a retry instead of an empty list', async () => {
+  await failRead();
   await view('history');
   assert.equal(await p.locator('#status').textContent(),'');
   assert.ok(await p.isVisible('#retryLists'));
   await click('#retryLists');
   await p.waitForFunction(()=>ready);
   assert.ok(await p.isHidden('#warning'));
+});
+
+test('A failed clear blocks deletion until a fresh read and a new confirmation', async()=>{
+  await send({action:'visit',item:card});
+  await load();
+  await view('history');
+  await click('#clearHistory');
+  await p.evaluate(()=>{
+    const original=chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage=async()=>{chrome.runtime.sendMessage=original;return {ok:false};};
+  });
+  await click('#confirmClear');
+  await p.locator('#retryLists').waitFor();
+  assert.ok(await p.isHidden('#historyTools'));
+  assert.ok(await p.isHidden('#confirmation'));
+  await p.evaluate(async()=>{await change('clear');await change('forget',{item:{type:'film',id:'7'}});});
+  assert.equal((await state()).history.length,1);
+  await click('#retryLists');
+  await render(1);
+  await click('#clearHistory');
+  await click('#confirmClear');
+  await render(0);
+  assert.deepEqual((await state()).history,[]);
+});
+
+test('Retry restores the title, year and poster for an already pasted link',async()=>{
+  await send({action:'save',item:{...card,title:'Дюна',years:'2021'},thumbnail:await thumbnail()});
+  try {
+    await failRead();
+    await p.fill('input','kinopoisk.ru/film/7/');
+    assert.match(await p.locator('.title').innerText(),/7/);
+    await click('#retryLists');
+    await render(1,'.cover canvas');
+    assert.equal(await p.locator('.title').innerText(),'Дюна');
+    assert.match(await p.locator('.meta').innerText(),/2021/);
+    assert.equal(await p.locator('.save').getAttribute('aria-pressed'),'true');
+  } finally { await send({action:'unsave',item:card}); }
+});
+
+test('The popup checks the tab after writing history before replacing a page',async()=>{
+  const updates=await p.evaluate(async item=>{
+    const original='https://www.kinopoisk.ru/film/7/';
+    const updates=[];
+    let tab;
+    window.close=()=>{};
+    chrome.tabs.get=async()=>tab;
+    chrome.tabs.update=async(id,{url})=>updates.push([id,url]);
+    for (const next of [{url:original},{url:original+'cast/'},{url:original,pendingUrl:original+'cast/'},
+      {url:original.replace('film','series')},{}]) {
+      tab={id:123,url:original};
+      chrome.runtime.sendMessage=async()=>{tab=next;return {state:library};};
+      await openItem(item,tab);
+    }
+    return updates;
+  },card);
+  assert.deepEqual(updates,[[123,'https://www.kinokino.vip/film/7/']]);
+  assert.match(await p.locator('#status').innerText(),/изменилась/);
+});
+
+test('Four search results use indexed lookups even with 5000 favorites',async()=>{
+  const calls=await p.evaluate(async()=>{
+    const favorites=Array.from({length:5000},(_,i)=>({type:'film',id:String(i+1)}));
+    chrome.runtime.sendMessage=async()=>({state:{favorites,history:[]}});
+    await change('read');
+    const key=Kino.key;
+    let count=0;
+    Kino.key=item=>{count++;return key(item);};
+    records=favorites.slice(-4);
+    display(0);
+    return count;
+  });
+  assert.ok(calls<100,'key lookups: '+calls);
+  await render(4,'.save[aria-pressed="true"]');
 });
 
 test('Failed history writes still open the movie and warn on the next launch', async () => {
@@ -231,12 +324,7 @@ test('A thumbnail quota failure retries only the card, in a fresh transaction', 
     };
   });
   try {
-    const thumbnail=await p.evaluate(()=>{
-      const canvas=document.createElement('canvas');
-      canvas.width=100; canvas.height=150;
-      return canvas.toDataURL('image/webp').split(',')[1];
-    });
-    const result=await send({action:'save',item:card,thumbnail});
+    const result=await send({action:'save',item:card,thumbnail:await thumbnail()});
     assert.equal(result.state.favorites[0].id,card.id);
     assert.deepEqual((await send({action:'read'})).posterKeys,[]);
   } finally {
@@ -245,16 +333,71 @@ test('A thumbnail quota failure retries only the card, in a fresh transaction', 
   }
 });
 
-test('Switching views during expansion keeps one request and the first new card', async () => {
-  const result = await p.evaluate(async()=>{
-    let resolve;
-    let calls=0;
-    const items = [1,2,3,4,5].map(id=>({id:String(id),type:'film'}));
+async function firstPage() {
+  await p.evaluate(()=>{
     input.value='Дюна';
-    records=items.slice(0,4);
+    records=[1,2,3,4].map(id=>({id:String(id),type:'film'}));
     canExpand=true;
     display(0);
     chrome.tabs.query=async()=>[{id:123}];
+  });
+}
+
+test('Switching views during tab discovery starts a fresh lookup',async()=>{
+  await firstPage();
+  const result=await p.evaluate(async()=>{
+    const query=chrome.tabs.query;
+    let resolve;
+    chrome.tabs.query=()=>new Promise(r=>{resolve=r;});
+    chrome.tabs.sendMessage=async()=>({items:[{type:'film',id:'5'}]});
+    const first=advance();
+    switchView('favorites');
+    switchView('search');
+    resolve([{id:123}]);
+    await first;
+    chrome.tabs.query=query;
+    await advance();
+    return [page,records.length,$('#openKP').hidden];
+  });
+  assert.deepEqual(result,[1,5,true]);
+});
+
+test('A silent tab times out and pagination can be retried',async()=>{
+  await firstPage();
+  await p.evaluate(()=>{
+    chrome.tabs.sendMessage=()=>new Promise(()=>{});
+    const schedule=window.setTimeout;
+    window.setTimeout=(fn,ms)=>schedule(fn,ms===10000?0:ms);
+  });
+  await click('#next');
+  await p.waitForFunction(()=>!loadingMore);
+  assert.match(await p.locator('#status').innerText(),/повторить/);
+  assert.ok(await p.isEnabled('#next'));
+  await p.evaluate(()=>{chrome.tabs.sendMessage=async()=>({items:[{type:'film',id:'5'}]});});
+  await click('#next');
+  await render(1);
+  assert.match(await p.locator('.title').innerText(),/5/);
+});
+
+test('The missing-tab prompt fits a 600px popup with four results in both themes',async()=>{
+  await firstPage();
+  await p.evaluate(async()=>{chrome.tabs.query=async()=>[];await advance();});
+  assert.ok(await p.isVisible('#openKP'));
+  for (const colorScheme of ['light','dark']) {
+    await p.emulateMedia({colorScheme});
+    const size=await p.evaluate(()=>[document.body.scrollHeight,$('footer').getBoundingClientRect().bottom]);
+    assert.ok(Math.max(...size)<=600,'popup size: '+size);
+    await render(4);
+  }
+  await p.emulateMedia({colorScheme:null});
+});
+
+test('Switching views during expansion keeps one request and the first new card', async () => {
+  await firstPage();
+  const result = await p.evaluate(async()=>{
+    let resolve;
+    let calls=0;
+    const items = [{type:'film',id:'5'}];
     chrome.tabs.sendMessage=()=>{calls++;return new Promise(r=>{resolve=r;});};
     const first=advance();
     await Promise.resolve();
@@ -266,6 +409,50 @@ test('Switching views during expansion keeps one request and the first new card'
     return [calls,page,records.length];
   });
   assert.deepEqual(result,[1,1,5]);
+});
+
+test('The page button follows the visible toolbar and the system theme', async()=>{
+  const tab=await ctx.newPage();
+  try {
+    await tab.route('https://www.kinopoisk.ru/**',route=>route.fulfill({
+      contentType:'text/html',body:'<div class="styles_header__a"><div class="styles_buttons__a">A</div></div>'}));
+    await tab.goto('https://www.kinopoisk.ru/film/22/');
+    const host=tab.locator('#kinokino-shortcut');
+    await host.waitFor();
+    await tab.evaluate(()=>{
+      const old=document.querySelector('.styles_header__a');
+      old.hidden=true;
+      const fresh=document.createElement('div');
+      fresh.className='styles_header__b';
+      const actions=document.createElement('div');
+      actions.className='styles_buttons__b';
+      actions.textContent='B';
+      fresh.append(actions);
+      document.body.append(fresh);
+    });
+    await tab.locator('.styles_buttons__b + #kinokino-shortcut').waitFor();
+    assert.equal(await host.count(),1);
+    // Inspect the closed shadow root without exposing it to page scripts.
+    const cdp=await ctx.newCDPSession(tab);
+    await cdp.send('DOM.enable');
+    await cdp.send('CSS.enable');
+    const {root}=await cdp.send('DOM.getDocument',{depth:-1,pierce:true});
+    const button=node=>node.nodeName==='BUTTON'?node:
+      [...(node.children||[]),...(node.shadowRoots||[])].map(button).find(Boolean);
+    const {nodeId}=button(root);
+    for (const [colorScheme,expected] of [['dark','rgb(27, 27, 32)'],['light','rgb(197, 246, 91)']]) {
+      await tab.emulateMedia({colorScheme});
+      // The background transitions for 150 ms inside the closed shadow root.
+      const deadline=Date.now()+2000;
+      let background;
+      do {
+        await tab.evaluate(()=>new Promise(requestAnimationFrame));
+        const {computedStyle}=await cdp.send('CSS.getComputedStyleForNode',{nodeId});
+        background=computedStyle.find(x=>x.name==='background-color').value;
+      } while (background!==expected && Date.now()<deadline);
+      assert.equal(background,expected);
+    }
+  } finally {await tab.close();}
 });
 
 test('The page button records the current card and opens only the normalized target', async () => {

@@ -19,6 +19,8 @@ test('Likely addresses and URIs cannot reach title search', async () => {
   let calls = 0;
   const client = load(() => { calls++; });
   for (const value of ['//www.kinopoisk.ru/film/3/?test=1','https://example.org','example.org/share?code=DEMO',
+    '/share?token=DEMO','../share','(example.org/share)','example.xn--p1ai/share','intranet/share?code=DEMO',
+    '?token=DEMO','#token=DEMO','（пример.рф/файл）','/private','(example.org/share?token=DEMO)',
     'mailto:test@example.org','test@example.org','tel:123','localhost:3000/secret','привет.рф/a',
     '127.0.0.1/x','[::1]:8000','ftp://test.org','kinopoisk.ru/name/7/','data:text/plain,x','tg:resolve','']) {
     await assert.rejects(client.search(value));
@@ -27,7 +29,7 @@ test('Likely addresses and URIs cannot reach title search', async () => {
 });
 
 test('Movie titles with punctuation still work', () => {
-  for (const title of ['Дюна: Часть вторая','Mission: Impossible','1+1','9 1/2 недель','Мистер и миссис Смит'])
+  for (const title of ['Дюна: Часть вторая','Mission: Impossible','1+1','9 1/2 недель','Мистер и миссис Смит','Face/Off','Кто я?','#живой'])
     assert.ok(Kino.isTitle(title),title);
 });
 

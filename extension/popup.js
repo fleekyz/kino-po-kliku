@@ -16,6 +16,8 @@ let canExpand = false;
 let loadingMore = false;
 let view = 'search';
 let library = {favorites:[], history:[]};
+let favorites = new Map();
+let recent = new Map();
 let privateWindow = Boolean(chrome.extension.inIncognitoContext);
 let ready = false;
 let opening = false;
@@ -28,7 +30,8 @@ const posterCache = new Map();
 let posterKeys = new Set();
 
 function savedCards(item) {
-  return [matching(library.favorites, item), matching(library.history, item)].filter(Boolean);
+  const key = Kino.key(item);
+  return [favorites.get(key), recent.get(key)].filter(Boolean);
 }
 
 function localPosters(items) {
@@ -109,7 +112,7 @@ function warn(text) {
 }
 
 async function change(action, data = {}) {
-  if (privateWindow) return false;
+  if (privateWindow || (!ready && action !== 'read' && action !== 'visit')) return false;
   const item = data.item;
   let timeout;
   try {
@@ -121,6 +124,8 @@ async function change(action, data = {}) {
     ]);
     if (!response?.state) throw Error('Storage unavailable');
     library = response.state;
+    favorites = new Map(library.favorites.map(card => [Kino.key(card), card]));
+    recent = new Map(library.history.map(card => [Kino.key(card), card]));
     if (action === 'read') {
       posterKeys = new Set(response.posterKeys);
       posterCache.clear();
@@ -129,8 +134,7 @@ async function change(action, data = {}) {
     } else {
       if (response.hasPoster) posterReady(Kino.key(item));
       if (action !== 'save') {
-        const kept = new Set([...library.favorites, ...library.history].map(Kino.key));
-        for (const key of posterKeys) if (!kept.has(key)) {
+        for (const key of posterKeys) if (!favorites.has(key) && !recent.has(key)) {
           posterKeys.delete(key);
           posterCache.delete(key);
         }
@@ -151,17 +155,13 @@ async function change(action, data = {}) {
   }
 }
 
-function matching(items, item) {
-  const key = Kino.key(item);
-  return items.find(saved => Kino.key(saved) === key);
-}
-
 function saveButton(item) {
+  const key = Kino.key(item);
   const button = document.createElement('button');
   button.className = 'save';
   button.append($('[data-view="favorites"] svg').cloneNode(true));
   const update = () => {
-    const saved = Boolean(matching(library.favorites, item));
+    const saved = favorites.has(key);
     button.setAttribute('aria-pressed', String(saved));
     button.title = saved ? 'Убрать из избранного' : 'Добавить в избранное';
     button.setAttribute('aria-label', button.title + ' — ' + (item.title || item.id));
@@ -170,7 +170,7 @@ function saveButton(item) {
   update();
   button.onclick = async () => {
     button.disabled = true;
-    const action = matching(library.favorites, item) ? 'unsave' : 'save';
+    const action = favorites.has(key) ? 'unsave' : 'save';
     if (await change(action, {item})) {
       if (view === 'favorites') showLibrary(page);
       if (!button.isConnected && view !== 'favorites') refreshVisibleSaves();
@@ -251,14 +251,28 @@ function display(index) {
   updatePager();
 }
 
+function sendMore(id, query) {
+  // Share only a live message, never an aborted tab lookup.
+  if (expansion?.id === id && expansion.query === query) return expansion.result;
+  let timer;
+  const result = Promise.race([
+    chrome.tabs.sendMessage(id, {type:'kinokino-more',query}, {frameId:0}).catch(() => null),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Tab timeout')), 10000); })
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (expansion?.result === result) expansion = null;
+  });
+  expansion = {id, query, result};
+  return result;
+}
+
 async function getMore(query, signal, openTab) {
-  const send = id => chrome.tabs.sendMessage(id, {type:'kinokino-more',query}, {frameId:0}).catch(() => null);
   if (openTab) {
     const tab = await chrome.tabs.create({url:'https://www.kinopoisk.ru/', active:false});
     for (let i=0; i<32 && !signal.aborted; i++) {
       await new Promise(resolve => setTimeout(resolve,350));
       if (signal.aborted) return null;
-      const result = await send(tab.id);
+      const result = await sendMore(tab.id, query);
       if (result) return result;
     }
     return null;
@@ -266,7 +280,7 @@ async function getMore(query, signal, openTab) {
   const tabs = await chrome.tabs.query({currentWindow:true, url:'https://www.kinopoisk.ru/*', discarded:false});
   for (const tab of tabs.sort((a,b) => Number(b.active)-Number(a.active))) {
     if (signal.aborted) break;
-    const result = await send(tab.id);
+    const result = await sendMore(tab.id, query);
     if (result) return result;
   }
   return null;
@@ -284,12 +298,8 @@ async function advance(openTab = false) {
   $('#openKP').hidden = true;
   updatePager();
   try {
-    // A view change can hide the results while the tab finishes the same request.
-    if (!expansion || expansion.query !== query || openTab)
-      expansion = {query, result:getMore(query, controller.signal, openTab)};
-    const result = await expansion.result;
+    const result = await getMore(query, controller.signal, openTab);
     if (request !== controller) return;
-    expansion = null;
     if (!result) {
       statusText.textContent = openTab ? 'Обновите вкладку Кинопоиска и нажмите «Далее».' :
         'Для следующих страниц нужна открытая вкладка Кинопоиска в этом окне.';
@@ -307,7 +317,6 @@ async function advance(openTab = false) {
     }
   } catch {
     if (request === controller) {
-      expansion = null;
       statusText.textContent = 'Не удалось загрузить страницу. Нажмите «Далее», чтобы повторить.';
     }
   } finally {
@@ -326,15 +335,21 @@ function span(cls, text) {
   return part;
 }
 
-async function openItem(item, tabId) {
+async function openItem(item, sourceTab) {
   const url = Kino.target(item);
   if (!url || opening) return;
   opening = true;
   try {
     // Opening the tab can destroy the popup immediately. Commit the choice first.
     if (!privateWindow) await change('visit', {item});
-    if (tabId !== undefined) await chrome.tabs.update(tabId, {url});
-    else await chrome.tabs.create({url});
+    if (sourceTab) {
+      const tab = await chrome.tabs.get(sourceTab.id);
+      if (tab.pendingUrl || !tab.url || tab.url !== sourceTab.url) {
+        statusText.textContent = 'Страница изменилась. Откройте расширение заново.';
+        return;
+      }
+      await chrome.tabs.update(sourceTab.id, {url});
+    } else await chrome.tabs.create({url});
     window.close();
   } catch {
     statusText.textContent = 'Не удалось открыть вкладку. Попробуйте ещё раз.';
@@ -423,7 +438,6 @@ function refresh() {
   list.replaceChildren();
   $('footer').hidden = $('#retry').hidden = true;
   const query = input.value.trim();
-  if (view === 'search' && expansion?.query !== query) expansion = null;
   $('#clear').hidden = !input.value;
   $('#current').hidden = view !== 'search' || Boolean(query) || !currentItem;
   if (!$('#current').hidden && !privateWindow) $('#currentSave').replaceChildren(saveButton(currentItem));
@@ -431,6 +445,12 @@ function refresh() {
   $('#historyTools').hidden = true;
   statusText.textContent = '';
   if (view !== 'search') return showLibrary(0);
+  const link = Kino.parseLink(query);
+  if (link) {
+    savedSearch = null;
+    records = [savedCards(link)[0] || link];
+    return display(0);
+  }
   if (savedSearch) {
     records = savedSearch.records;
     canExpand = savedSearch.canExpand;
@@ -442,11 +462,7 @@ function refresh() {
     if (!currentItem) statusText.textContent = 'Найдите фильм или сериал, чтобы открыть его на KinoKino в новой вкладке.';
     return;
   }
-  const link = Kino.parseLink(query);
-  if (link) {
-    records = [matching(library.favorites, link) || matching(library.history, link) || link];
-    display(0);
-  } else if (!Kino.isTitle(query)) {
+  if (!Kino.isTitle(query)) {
     statusText.textContent = query.length > 150 ? 'Введите название длиной до 150 символов.' :
       'Нужна ссылка на фильм или сериал с Кинопоиска.';
   } else {
@@ -463,6 +479,7 @@ function clearInput() {
 
 for (const button of $('#sections').children) button.onclick = () => switchView(button.dataset.view);
 function confirmDelete(confirming) {
+  if (!ready || view !== 'history') return;
   $('#historyTools').hidden = confirming;
   $('#confirmation').hidden = !confirming;
   (confirming ? $('#cancelClear') : $('#clearHistory')).focus();
@@ -470,12 +487,13 @@ function confirmDelete(confirming) {
 $('#clearHistory').onclick = () => confirmDelete(true);
 $('#cancelClear').onclick = () => confirmDelete(false);
 $('#confirmClear').onclick = async () => {
+  if (!ready || view !== 'history' || $('#confirmation').hidden) return;
+  $('#confirmClear').disabled = true;
   const cleared = await change('clear');
-  if (view !== 'history') return;
-  confirmDelete(false);
-  if (cleared) clearInput();
+  $('#confirmClear').disabled = false;
+  if (cleared && view === 'history') clearInput();
 };
-$('#go').onclick = () => openItem(currentItem, currentTab.id);
+$('#go').onclick = () => openItem(currentItem, currentTab);
 $('#prev').onclick = () => { if (page > 0 && !loadingMore) display(page - 1); };
 $('#next').onclick = () => advance();
 $('#openKP').onclick = () => advance(true);
@@ -491,8 +509,10 @@ $('#retry').onclick = refresh;
 $('#retryLists').onclick = async () => {
   $('#retryLists').disabled = true;
   if (await change('read')) {
-    if (view === 'search') refreshVisibleSaves();
-    else showLibrary(0);
+    if (view !== 'search') showLibrary(0);
+    else if (Kino.parseLink(input.value)) refresh();
+    else if (records.length) display(page);
+    else refreshVisibleSaves();
   }
   $('#retryLists').disabled = false;
 };
@@ -538,7 +558,7 @@ async function init() {
       item.poster = Kino.posterUrl(result?.poster);
     }).catch(() => {});
   }
-  if (view === 'search' && input.value.trim()) {
+  if (view === 'search' && input.value.trim() && !Kino.parseLink(input.value)) {
     if (records.length) display(page);
     return;
   }

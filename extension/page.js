@@ -17,6 +17,11 @@
     button::before { content: ''; width: 14px; height: 16px; background: #c5f65b;
         clip-path: polygon(0 0,100% 50%,0 100%); }
     button:hover { background: #34343b; transform: translateY(-1px); }
+    @media (prefers-color-scheme: light) {
+      button { background: #c5f65b; color: #191b15; }
+      button::before { background: currentColor; }
+      button:hover { background: #d3ff72; }
+    }
     button:active { transform: translateY(1px); }
     button:focus-visible { outline: 3px solid #769f12; outline-offset: 3px; }
   `;
@@ -110,8 +115,9 @@
       host.remove();
       return;
     }
-    const actions = document.querySelector('[class*="styles_header__"] > [class*="styles_buttons__"]');
-    if (actions && actions.getClientRects().length) {
+    const actions = [...document.querySelectorAll('[class*="styles_header__"] > [class*="styles_buttons__"]')]
+      .find(node => node.getClientRects().length);
+    if (actions) {
       host.removeAttribute('data-floating');
       if (actions.nextElementSibling !== host) actions.after(host);
     } else {
@@ -131,6 +137,10 @@
       update();
     });
   }
+  // A replaced toolbar can stay in the DOM inside a hidden header.
+  new ResizeObserver(() => {
+    if (host.isConnected && !host.getClientRects().length) refresh();
+  }).observe(host);
   new MutationObserver(() => {
     if (previous !== location.pathname || (destination &&
         (!host.isConnected || host.hasAttribute('data-floating')))) refresh();

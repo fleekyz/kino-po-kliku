@@ -12,6 +12,7 @@ function page({origin='https://www.kinopoisk.ru',canonical,fetch,ogImage=poster}
   const host = {attachShadow:()=>({append(){}}),setAttribute(){},hasAttribute(){},addEventListener(){}};
   const document = {
     createElement:()=>host,body:{append(){}},
+    querySelectorAll:()=>[],
     querySelector(selector) {
       if (selector.includes('canonical')) return {href:canonical};
       if (selector.includes('og:image')) return {content:ogImage};
@@ -23,7 +24,7 @@ function page({origin='https://www.kinopoisk.ru',canonical,fetch,ogImage=poster}
   const location = new URL(origin+'/film/7/');
   vm.runInNewContext(source('kino.js')+'\n'+source('page.js'),{
     document, location, chrome:{runtime}, window:{addEventListener(){}}, URL, fetch, AbortSignal,
-    MutationObserver:class {observe(){}},requestAnimationFrame:fn=>fn()
+    MutationObserver:class {observe(){}}, ResizeObserver:class {observe(){}}, requestAnimationFrame:fn=>fn()
   });
   return (message,sender={id:'test',url:runtime.getURL('popup.html')}) =>
     new Promise(resolve=>{if (!listener(message,sender,resolve)) resolve(null);});
@@ -45,6 +46,7 @@ test('Only this popup can request additional results on www, never for a URL', a
   assert.equal(await send(more,{id:'other',url:'chrome-extension://test/popup.html'}),null);
   assert.equal(await send(more,{id:'test',url:'https://www.kinopoisk.ru/'}),null);
   assert.equal(await send({...more,query:'example.org/path?token=x'}),null);
+  assert.equal(await send({...more,query:'/share?token=x'}),null);
   assert.equal(await page({fetch,origin:'https://kinopoisk.ru'})(more),null);
   assert.equal(calls,0);
 });

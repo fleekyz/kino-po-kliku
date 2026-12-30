@@ -27,10 +27,12 @@ globalThis.Kino = (() => {
 
   function isTitle(value) {
     if (typeof value !== 'string' || !value.trim() || value.length > 150) return false;
-    const text = value.trim();
+    const text = value.trim().normalize('NFKC');
+    // Pasted paths and query parameters can contain private tokens.
+    if (/^(?:[./]*\/|\?\S)|[?#&][^\s?#&=]+=/.test(text)) return false;
     return !/\/\/|\\|@|^(?:https?|mailto|tel|file|data|javascript|ftp|blob|chrome|magnet):/i.test(text) &&
       !/^[a-z][a-z0-9+.-]*:\S/i.test(text) &&
-      !/(?:^|\s)(?:(?:[\p{L}\d-]+\.)+[\p{L}]{2,}|(?:\d+\.){3}\d+|localhost|\[[\da-f:]+\])(?=[:/?#\s]|$)/iu.test(text);
+      !/(?:^|[^\p{L}\d-])(?:(?:[\p{L}\d-]+\.)+(?:[\p{L}]{2,}|xn--[a-z\d-]+)|(?:\d+\.){3}\d+|localhost|\[[\da-f:]+\])(?=[:/?#\s)\]>"'»]|$)/iu.test(text);
   }
 
   function posterUrl(value) {
