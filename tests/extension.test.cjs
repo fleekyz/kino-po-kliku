@@ -22,8 +22,9 @@ test('Manifest V3, browser permissions and package contents', () => {
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self';/);
   assert.deepEqual(manifest.background, {service_worker:'background.js',type:'module'});
-  const expected = ['manifest.json','kino.js','page.js','popup.js','popup.css','popup.html','library.js','background.js',
+  const packageFiles = ['manifest.json','kino.js','page.js','popup.js','popup.css','popup.html','library.js','background.js',
     'icon16.png','icon32.png','icon48.png','icon128.png'];
+  const expected = [...packageFiles, 'README.md'];
   assert.deepEqual(fs.readdirSync(dir).sort(), expected.sort());
   for (const f of expected) assert.ok(fs.lstatSync(path.join(dir,f)).isFile());
   for (const name of ['kino.js','page.js','popup.js']) new vm.Script(read(name), { filename:name });

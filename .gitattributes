@@ -1,3 +1,4 @@
 * text=auto eol=lf
 extension/** -text
+extension/*.md text eol=lf
 *.png binary

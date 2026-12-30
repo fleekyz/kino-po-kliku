@@ -10,7 +10,8 @@ try {
     $output = Join-Path $PSScriptRoot 'dist'
     New-Item -ItemType Directory -Force -Path $output | Out-Null
     $file = Join-Path $output "KinoPoKliku-$($manifest.version)-store.zip"
-    $files = @(Get-ChildItem -LiteralPath $source -File | Sort-Object Name)
+    # Keep the developer guide out of the store package. Tests enforce the file list.
+    $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object Name -cne 'README.md' | Sort-Object Name)
     Compress-Archive -LiteralPath $files.FullName -DestinationPath $file -Force
     $zip = [IO.Compression.ZipFile]::OpenRead($file)
     try {
