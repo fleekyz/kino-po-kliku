@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {runStore} from '../.github/store.mjs';
+import {releaseNotes} from '../.github/release-notes.mjs';
+
+test('Релиз включает только раздел нужной версии и имя её ZIP', () => {
+  const log = '# История\r\n## 1.3.40\r\nДругое\r\n## 1.3.4\r\n### Поиск\r\n- Фильтры\r\n## 1.3.3\r\nСтарое';
+  const notes = releaseNotes(log, '1.3.4');
+  assert.match(notes, /^### Поиск\r\n- Фильтры/);
+  assert.match(notes, /KinoPoKliku-1\.3\.4-store\.zip/);
+  assert.doesNotMatch(notes, /Другое|Старое/);
+  for (const bad of ['', '## 1.3.4\n ', log + '\n## 1.3.4\nПовтор'])
+    assert.throws(() => releaseNotes(bad, '1.3.4'), /CHANGELOG/);
+});
 
 const itemId = 'eooibphinbknjaippljhcgppokckiiap';
 const options = {token:'test', publisher:'test-id', version:'1.3.0', zip:Buffer.from('test'),mode:'draft'};
