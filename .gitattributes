@@ -1,4 +1,5 @@
 * text=auto eol=lf
+# Сохраняем байты файлов, которые попадают в ZIP, при сборке на Windows и Linux.
 extension/** -text
 extension/*.md text eol=lf
 *.png binary
