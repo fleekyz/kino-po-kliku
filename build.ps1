@@ -1,4 +1,11 @@
 #Requires -Version 7.0
+<#
+.SYNOPSIS
+Проверяет расширение и создаёт ZIP для Chrome Web Store в папке dist.
+.DESCRIPTION
+Локально запускает автономные тесты, в GitHub Actions также проверяет интерфейс в Chrome.
+Сверяет состав архива и SHA-256 каждого файла с исходниками. Ничего не публикует.
+#>
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
