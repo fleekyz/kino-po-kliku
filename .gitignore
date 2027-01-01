@@ -1,5 +1,8 @@
+# Локальная сборка и зависимости тестов
 /dist/
 node_modules/
+
+# Настройки окружения и ключи доступа
 .env
 .env.*
 *.pem
@@ -19,6 +22,8 @@ service-account*.json
 service_account*.json
 credentials.json
 token.json
+
+# Архивы, журналы и настройки редакторов
 *.crx
 *.zip
 *.log
