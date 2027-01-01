@@ -100,22 +100,84 @@ async function finishPoster(item) {
   if (result.hasPoster) await chrome.runtime.sendMessage({type:'poster-ready', key:Kino.key(item)});
 }
 
+// One check for every popup in this profile, including across worker restarts.
+let pendingCheck;
+async function checkKinoKino() {
+  if (!await chrome.permissions.contains(Kino.checkPermission)) return 'off';
+  const {kinoCheck} = await chrome.storage.local.get('kinoCheck');
+  const at = Date.now();
+  if (Number.isSafeInteger(kinoCheck?.at) && at >= kinoCheck.at && at - kinoCheck.at < 3600000)
+    return kinoCheck.status;
+  // Reserve the hour before sending anything, even if Chrome exits mid-request.
+  await chrome.storage.local.set({kinoCheck:{at,status:'interrupted'}});
+  const results = await Promise.all(Kino.kinoHosts.map(probe));
+  const status = results.find(host => Kino.kinoHosts.includes(host)) ||
+    (results.includes('unknown') ? 'unknown' : 'down');
+  await chrome.storage.local.set({kinoCheck:{at,status}});
+  return status;
+}
+
+async function probe(host) {
+  try {
+    const response = await fetch('https://' + host + '/', {
+      method:'HEAD', credentials:'omit', referrerPolicy:'no-referrer', cache:'no-store',
+      redirect:'manual', signal:AbortSignal.timeout(3000)
+    });
+    // Redirects do not confirm that the destination works. Probe known hosts independently.
+    if (response.ok) return host;
+    return [403,405,429,501].includes(response.status) ? 'unknown' : null;
+  } catch { return null; }
+}
+
+// A successful navigation can close the popup before it can record history.
+async function openCard(request) {
+  const {item,site} = request;
+  if (!Kino.key(item)) return {error:'invalid'};
+  if (site !== 'kinokino' && !Kino.lordQuery(item)) {
+    const {state} = await transact({action:'read'}).catch(() => ({}));
+    if (state) {
+      for (const list of [state.favorites,state.history]) {
+        const saved = list.find(entry => Kino.key(entry) === Kino.key(item));
+        if (saved && Kino.lordQuery(saved)) { item.title = saved.title; break; }
+      }
+    }
+  }
+  const result = await Kino.navigate(request);
+  if (!result.ok) return result;
+  try {
+    await storeCard({...request,action:'visit'});
+  } catch {
+    await chrome.action.setBadgeText({text:'!'});
+  }
+  return result;
+}
+
+async function storeCard(message) {
+  const {action,item,thumbnail} = message;
+  const result = await transact(message).catch(error => {
+    if (!thumbnail || error?.name !== 'QuotaExceededError') throw error;
+    return transact({...message,thumbnail:null});
+  });
+  if (['visit','save'].includes(action) && !result.hasPoster && !thumbnail && item.poster)
+    finishPoster(item).catch(() => {}); // Missing pictures can be filled from search later.
+  return result;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   const request = Library.authorize(message, sender, chrome.runtime);
   if (!request) return;
-  const {action, item, items, thumbnail} = request.message;
+  const {action, items} = request.message;
+  if (action === 'open') {
+    openCard(request.message).then(reply, () => reply({error:'navigation'}));
+    return true;
+  }
+  if (action === 'check' && request.popup) {
+    pendingCheck ??= checkKinoKino().finally(() => { pendingCheck = null; });
+    pendingCheck.then(reply, () => reply('unknown'));
+    return true;
+  }
   if (action === 'posters' && (!Array.isArray(items) || items.length > 4 ||
-      !items.every(card => Kino.target(card)))) return;
-  transact(request.message).catch(error => {
-    if (!thumbnail || error?.name !== 'QuotaExceededError') throw error;
-    return transact({...request.message, thumbnail:null});
-  }).then(result => {
-    reply(request.popup ? result : {ok:true});
-    if (['visit','save'].includes(action) && !result.hasPoster && !thumbnail && item.poster)
-      finishPoster(item).catch(() => {}); // Missing pictures can be filled from search later.
-  }, () => {
-    if (action === 'visit') chrome.action.setBadgeText({text:'!'});
-    reply({ok:false});
-  });
+      !items.every(Kino.key))) return;
+  storeCard(request.message).then(reply, () => reply({ok:false}));
   return true;
 });

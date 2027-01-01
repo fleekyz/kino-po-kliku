@@ -10,9 +10,39 @@ const load = fetch => vm.runInNewContext(read('kino.js') + '\nKino;', { URL, fet
 const Kino = load();
 const manifest = JSON.parse(read('manifest.json'));
 
+test('Local privacy policy covers this version, all destinations and the site preference',()=>{
+  const policy=fs.readFileSync(path.join(dir,'../PRIVACY.md'),'utf8');
+  assert.ok(policy.includes(manifest.version));
+  assert.ok(policy.includes('chrome.storage.local'));
+  for (const host of Kino.kinoHosts) assert.ok(policy.includes(host),host);
+  assert.match(policy,/HEAD/);
+  assert.match(policy,/не чаще раза в час/);
+  for (const site of ['lordfilm','mirror','kinokino']) {
+    const url=new URL(Kino.target({type:'film',id:'326'},site));
+    assert.ok(policy.includes(url.hostname),url.hostname);
+  }
+});
+
 test('Protocol-relative card links discard private parameters locally', () => {
   const link = Kino.parseLink('//www.kinopoisk.ru/series/1381125/?test=1#cast');
-  assert.equal(Kino.target(link), 'https://www.kinokino.vip/series/1381125/');
+  assert.equal(Kino.target(link,'kinokino'), 'https://kinokino.vip/series/1381125/');
+  assert.equal(Kino.target(link,'lordfilm'),'https://303.lordfilm64.com/index.php?do=search&subaction=search&story=1381125');
+});
+
+test('LordFilm uses the selected host, strips private parameters and handles short film IDs',()=>{
+  const search = (item,site='lordfilm')=>new URL(Kino.target(item,site));
+  const film = {type:'film',id:'326',title:'Побег из Шоушенка (фильм, 1994) — Кинопоиск'};
+  assert.equal(search(film).searchParams.get('story'),'Побег из Шоушенка');
+  assert.equal(search({...film,id:'258687',title:'Интерстеллар'}).searchParams.get('story'),'258687');
+  assert.equal(search({...film,id:435,title:'Зелёная миля (1999)'}).searchParams.get('story'),'Зелёная миля');
+  assert.equal(search({...film,type:'series',title:'Сериал & фильм'},'mirror').searchParams.get('story'),'Сериал & фильм');
+  for (const title of [undefined,'https://example.org/private','/share?token=test','а']) {
+    assert.equal(search({...film,title},'mirror').href,'https://rm.lordfilm5.pro/index.php?do=search&subaction=search&story=326');
+  }
+  for (const bad of [null,undefined,'toString','__proto__','https://example.org','unknown'])
+    assert.equal(Kino.target(film,bad),null);
+  assert.equal(Kino.target({...film,type:'person'},'lordfilm'),null);
+  assert.equal(Kino.target({...film,id:'1&x=secret'},'mirror'),null);
 });
 
 test('Likely addresses and URIs cannot reach title search', async () => {
@@ -75,7 +105,10 @@ test('Manifest V3, browser permissions and package contents', () => {
   for (const n of manifest.version.split('.')) assert.ok(Number(n) <= 65535 && String(Number(n)) === n);
   const origins = ['https://www.kinopoisk.ru/*','https://kinopoisk.ru/*'];
   assert.deepEqual(manifest.host_permissions, origins);
-  assert.deepEqual(manifest.permissions ?? [], []);
+  assert.deepEqual(manifest.optional_host_permissions, ['https://kinokino.vip/*','https://kinokino.red/*','https://brogiro.lat/*']);
+  assert.deepEqual([...Kino.checkPermission.origins],manifest.optional_host_permissions);
+  assert.ok(manifest.description.length<=132);
+  assert.deepEqual(manifest.permissions, ['storage']);
   assert.equal(manifest.content_scripts.length,1);
   assert.deepEqual(manifest.content_scripts[0].matches, origins);
   assert.equal(manifest.action.default_popup, 'popup.html');
@@ -89,14 +122,36 @@ test('Manifest V3, browser permissions and package contents', () => {
   for (const name of ['kino.js','page.js','popup.js']) new vm.Script(read(name), { filename:name });
 });
 
+test('Settings normalize legacy and invalid choices and always keep a visible default',()=>{
+  assert.equal(Kino.preferences({site:'mirror'}).lord,'mirror');
+  const invalid=Kino.preferences({site:'external',theme:'pink',only:'other',lord:'example.org'});
+  assert.deepEqual([invalid.primary.id,invalid.theme,invalid.only,invalid.lord],['kinokino','auto','both','lordfilm']);
+  for(const only of ['kinokino','lordfilm','both']) {
+    const prefs=Kino.preferences({site:'kinokino',only,lord:'mirror'});
+    assert.ok(prefs.enabled.includes(prefs.primary));
+    assert.equal(prefs.primary.id,only==='lordfilm'?'mirror':'kinokino');
+    assert.equal(prefs.enabled.length,only==='both'?2:1);
+  }
+});
+
+test('Only known checked hosts may replace the KinoKino address',()=>{
+  const item={type:'series',id:'1381125'};
+  for(const host of ['kinokino.red','brogiro.lat','kinokino.vip']) {
+    assert.equal(Kino.target(item,'kinokino',host),'https://'+host+'/series/1381125/');
+    assert.equal(Kino.target(item,'mirror',host),Kino.target(item,'mirror'));
+  }
+  for(const host of [null,'brogiro.lat@evil.com','kinokino.vip/other','https://other.example','down'])
+    assert.equal(Kino.target(item,'kinokino',host),'https://kinokino.vip/series/1381125/');
+});
+
 test('Links keep only the film or series identifier', () => {
-  assert.equal(Kino.target(Kino.parseLink('https://www.kinopoisk.ru/series/1381125/?from=test#cast')),
-    'https://www.kinokino.vip/series/1381125/');
-  assert.equal(Kino.target(Kino.parseLink('kinopoisk.ru/film/258687')),
-    'https://www.kinokino.vip/film/258687/');
+  assert.equal(Kino.target(Kino.parseLink('https://www.kinopoisk.ru/series/1381125/?from=test#cast'),'kinokino'),
+    'https://kinokino.vip/series/1381125/');
+  assert.equal(Kino.target(Kino.parseLink('kinopoisk.ru/film/258687'),'kinokino'),
+    'https://kinokino.vip/film/258687/');
   for (const url of ['https://kinopoisk.ru.invalid/film/3/', 'https://www.kinopoisk.ru/name/7/',
     'https://example.com/film/7/', 'https://kinopoisk.ru/series/1abc/']) assert.equal(Kino.parseLink(url),null);
-  for (const id of ['0','hello','2?x',-1,{},null]) assert.equal(Kino.target({type:'film',id}), null);
+  for (const id of ['0','hello','2?x',-1,{},null]) assert.equal(Kino.target({type:'film',id},'kinokino'), null);
 });
 
 test('Search lists remove duplicate entries, preserve series and restrict poster URLs', () => {
@@ -215,17 +270,25 @@ test('History keeps the latest 100 distinct cards, moves repeats to the top and 
 test('Only popup manages lists, page may report only its own card, incognito is excluded', async () => {
   const {Library} = await import('../extension/library.js');
   const runtime = {id:'test', getURL:file=>'chrome-extension://test/'+file};
-  const page = {id:runtime.id,frameId:0,url:'https://www.kinopoisk.ru/film/25/?x=1',tab:{incognito:false}};
+  const url = 'https://www.kinopoisk.ru/film/25/?x=1';
+  const page = {id:runtime.id,frameId:0,url,tab:{id:42,incognito:false,url}};
   const popup = {id:runtime.id,url:runtime.getURL('popup.html')};
-  const visit = {action:'visit',item:{type:'film',id:'25',title:'Фильм — Кинопоиск',extra:'ignore'}};
+  const visit = {action:'open',site:'kinokino',host:'brogiro.lat',sourceTab:{id:1,url:'https://example.org/'},
+    item:{type:'film',id:'25',title:'Фильм — Кинопоиск',extra:'ignore'}};
   const authorize = (message,sender) => Library.authorize(message,sender,runtime);
-  assert.deepEqual(authorize(visit,page),{popup:false,message:{action:'visit',item:{type:'film',id:'25',title:'Фильм'}}});
-  for (const action of ['read','clear','save','unsave','forget','posters','backfill']) {
+  assert.deepEqual(authorize(visit,page),{popup:false,message:{action:'open',site:'kinokino',
+    sourceTab:{id:42,url},allowShort:false,item:{type:'film',id:'25',title:'Фильм'}}});
+  for (const action of ['read','clear','save','unsave','forget','posters','backfill','visit','check']) {
     assert.equal(authorize({action},page),null);
     assert.ok(authorize({action},popup).popup);
   }
-  for(const override of [{id:'foreign'},{frameId:1},{tab:{incognito:true}},
-    {url:'https://kinopoisk.ru/series/25/'},{url:'https://kinopoisk.ru/film/250/'},
+  const moved = {...page,url:'https://www.kinopoisk.ru/film/250/'};
+  assert.deepEqual(authorize(visit,moved),authorize(visit,page));
+  assert.equal(authorize({...visit,item:{type:'film',id:'250'}},moved),null);
+  for(const override of [{id:'foreign'},{frameId:1},{tab:{url,incognito:true}},{tab:{}},{tab:{url,pendingUrl:url}},
+    {tab:{url:'https://www.kinopoisk.ru/series/25/'}},{tab:{url:'https://www.kinopoisk.ru/film/250/'}},
+    {tab:{url:'https://www.kinopoisk.ru.invalid/film/25/'}},{tab:{url:'http://www.kinopoisk.ru/film/25/'}},
+    {url:'https://kinopoisk.ru/film/25/'},
     {url:'https://example.com/film/25/'},{url:'http://kinopoisk.ru/film/25/'}]) {
     assert.equal(authorize(visit,{...page,...override}),null);
   }

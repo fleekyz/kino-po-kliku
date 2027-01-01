@@ -85,6 +85,7 @@ test('Popup follows color changes without reloading or clearing the search', asy
     ['light','rgb(255, 255, 255)','rgb(56, 104, 0)']
   ]) {
     await p.emulateMedia({colorScheme});
+    await p.waitForFunction(theme=>document.documentElement.dataset.theme===theme,colorScheme);
     assert.equal(await p.evaluate(()=>getComputedStyle(document.body).backgroundColor),background);
     assert.equal(await p.locator('#sections [aria-pressed=true]').evaluate(el=>getComputedStyle(el).color),accent);
     assert.equal(await p.locator('input').inputValue(),'kinopoisk.ru/film/7/');
@@ -207,24 +208,37 @@ test('Retry restores the title, year and poster for an already pasted link',asyn
   } finally { await send({action:'unsave',item:card}); }
 });
 
-test('The popup checks the tab after writing history before replacing a page',async()=>{
-  const updates=await p.evaluate(async item=>{
-    const original='https://www.kinopoisk.ru/film/7/';
-    const updates=[];
-    let tab;
-    window.close=()=>{};
-    chrome.tabs.get=async()=>tab;
-    chrome.tabs.update=async(id,{url})=>updates.push([id,url]);
-    for (const next of [{url:original},{url:original+'cast/'},{url:original,pendingUrl:original+'cast/'},
-      {url:original.replace('film','series')},{}]) {
-      tab={id:123,url:original};
-      chrome.runtime.sendMessage=async()=>{tab=next;return {state:library};};
-      await openItem(item,tab);
+async function captureTabs(t) {
+  const worker=ctx.serviceWorkers()[0];
+  await p.evaluate(()=>{window.close=()=>{};});
+  await worker.evaluate(()=>{
+    self.originalTabs={create:chrome.tabs.create,update:chrome.tabs.update,get:chrome.tabs.get};
+    self.targets=[];
+    chrome.tabs.create=async({url})=>targets.push(url);
+  });
+  t.after(async()=>{await worker.evaluate(()=>Object.assign(chrome.tabs,originalTabs));});
+  return worker;
+}
+
+test('A replaced or pending tab cannot create a history entry',async t=>{
+  const worker=await captureTabs(t);
+  const original='https://www.kinopoisk.ru/film/7/';
+  await worker.evaluate(()=>{
+    chrome.tabs.get=async()=>self.tab;
+    chrome.tabs.update=async(id,{url})=>targets.push([id,url]);
+  });
+  for (const next of [{url:original+'cast/'},{url:original,pendingUrl:original+'cast/'},
+    {url:original.replace('film','series')},{},{url:original}]) {
+    await worker.evaluate(next=>{self.tab={id:123,...next};},next);
+    await p.evaluate(([item,url])=>openItem(item,{id:123,url}),[card,original]);
+    if (next.url!==original || next.pendingUrl) {
+      assert.match(await p.locator('#status').innerText(),/изменилась/);
+      assert.equal((await state()).history.length,0);
     }
-    return updates;
-  },card);
-  assert.deepEqual(updates,[[123,'https://www.kinokino.vip/film/7/']]);
-  assert.match(await p.locator('#status').innerText(),/изменилась/);
+  }
+  assert.deepEqual(await worker.evaluate(()=>targets),[[123,'https://kinokino.vip/film/7/']]);
+  assert.equal((await state()).history.length,1);
+  await send({action:'clear'});
 });
 
 test('Four search results use indexed lookups even with 5000 favorites',async()=>{
@@ -243,16 +257,17 @@ test('Four search results use indexed lookups even with 5000 favorites',async()=
   await render(4,'.save[aria-pressed="true"]');
 });
 
-test('Failed history writes still open the movie and warn on the next launch', async () => {
-  const target=await p.evaluate(async item=>{
-    chrome.runtime.sendMessage=async()=>({ok:false});
-    window.close=()=>{};
-    let target;
-    chrome.tabs.create=async tab=>{target=tab.url;};
-    await openItem(item);
-    return target;
-  },card);
-  assert.equal(target,'https://www.kinokino.vip/film/7/');
+test('Failed history writes still open the movie and warn on the next launch', async t=>{
+  const worker=await captureTabs(t);
+  await worker.evaluate(()=>{
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(){
+      IDBObjectStore.prototype.put=put;
+      throw Error('Storage failure');
+    };
+  });
+  await p.evaluate(item=>openItem(item),card);
+  assert.deepEqual(await worker.evaluate(()=>targets),['https://kinokino.vip/film/7/']);
   await load();
   await p.locator('#warning').waitFor();
   assert.match(await p.locator('#warning').innerText(),/историю/);
@@ -455,15 +470,495 @@ test('The page button follows the visible toolbar and the system theme', async()
   } finally {await tab.close();}
 });
 
+test('Site choice persists across views and restarts, without changing cards or private preferences',async t=>{
+  const item={type:'series',id:'1381125',title:'Магическая битва'};
+  await send({action:'save',item});
+  await send({action:'visit',item});
+  try {
+    await load();
+    assert.equal(await p.inputValue('#site'),'kinokino');
+    await p.fill('input','kinopoisk.ru/series/1381125/?private=test');
+    await click('#settingsButton');
+    await p.selectOption('#site','lordfilm');
+    await p.selectOption('#lord','mirror');
+    await click('#done');
+    assert.equal(await p.locator('.title').innerText(),item.title);
+    await p.waitForFunction(async()=>(await chrome.storage.local.get('site')).site==='mirror');
+    await load();
+    assert.equal(await p.inputValue('#site'),'mirror');
+    const worker=await captureTabs(t);
+    for (const section of ['favorites','history','search']) {
+      await view(section);
+      if (section==='search') await p.fill('input','kinopoisk.ru/series/1381125/?private=test');
+      await click('.open');
+      await p.waitForFunction(()=>!opening);
+    }
+    assert.deepEqual(await worker.evaluate(()=>targets),
+      Array(3).fill('https://rm.lordfilm5.pro/index.php?do=search&subaction=search&story=1381125'));
+    assert.equal((await state()).history.length,1);
+    const stored=await p.evaluate(async()=>{
+      const root=document.createElement('span');
+      let options,update;
+      await Kino.bindSettings(root,true,document.createElement('span'),(prefs,change)=>{options=prefs;update=change});
+      const initial=options.primary.id;
+      await update({theme:'light',only:'lordfilm'});
+      return [initial,options.primary.id,root.dataset.theme,(await chrome.storage.local.get('site')).site];
+    });
+    assert.deepEqual(stored,['kinokino','lordfilm','light','mirror']);
+    await p.evaluate(()=>chrome.storage.local.set({site:'https://example.org/'}));
+    await p.waitForFunction(()=>prefs.primary.id==='kinokino');
+  } finally {
+    await p.evaluate(()=>chrome.storage.local.clear());
+    await send({action:'unsave',item});
+    await send({action:'clear'});
+  }
+});
+
+test('Settings preserve pagination, theme and visible providers through reloads',async()=>{
+  try {
+    await p.emulateMedia({colorScheme:'dark'});
+    await firstPage();
+    await p.evaluate(()=>{records.push({id:'5',type:'film'});display(1);});
+    await click('#settingsButton');
+    await click('#themes [data-theme=light]');
+    await click('#resources [data-provider=kinokino]');
+    assert.ok(await p.isDisabled('#resources [data-provider=lordfilm]'));
+    assert.ok(await p.isDisabled('#site'));
+    assert.ok(await p.isDisabled('#fallback'));
+    await p.keyboard.press('Escape');
+    assert.equal(await p.inputValue('input'),'Дюна');
+    assert.equal(await p.evaluate(()=>page),1);
+    await render(1,'.sources button');
+    assert.equal(await p.locator('.sources button').innerText(),'LordFilm');
+    await load();
+    assert.equal(await p.getAttribute('html','data-theme'),'light');
+    assert.equal(await p.inputValue('#site'),'lordfilm');
+    await click('#settingsButton');
+    await click('#resources [data-provider=kinokino]');
+    await click('#resources [data-provider=lordfilm]');
+    assert.ok(await p.isHidden('#address'));
+    await click('#themes [data-theme=auto]');
+    await click('#done');
+    assert.equal(await p.getAttribute('html','data-theme'),'dark');
+    assert.equal(await p.inputValue('#site'),'kinokino');
+  } finally {
+    await p.emulateMedia({colorScheme:null});
+    await p.evaluate(()=>chrome.storage.local.clear());
+  }
+});
+
+test('Individual buttons never change the default in search, favorites and history',async t=>{
+  const item={type:'series',id:'1381125',title:'Магическая битва'};
+  try {
+    await send({action:'save',item});
+    await load();
+    const worker=await captureTabs(t);
+    await p.fill('input','kinopoisk.ru/series/1381125/');
+    for (const section of ['search','favorites','history']) {
+      if(section==='history') await p.evaluate(()=>change('read'));
+      if(section!=='search') await view(section);
+      for (const selector of ['.sources [data-provider=lordfilm]','.sources [data-provider=kinokino]']) {
+        await click(selector);
+        await p.waitForFunction(()=>!opening);
+      }
+      await p.press('input','Enter');
+      await p.waitForFunction(()=>!opening);
+    }
+    const kino='https://kinokino.vip/series/1381125/';
+    const lord='https://303.lordfilm64.com/index.php?do=search&subaction=search&story=1381125';
+    assert.deepEqual(await worker.evaluate(()=>targets),Array(3).fill([lord,kino,kino]).flat());
+    assert.equal(await p.inputValue('#site'),'kinokino');
+  } finally {
+    await send({action:'unsave',item});
+    await send({action:'clear'});
+  }
+});
+
+test('Three HEAD probes share one hour even on failure, concurrent requests and popup reload',async()=>{
+  const worker=ctx.serviceWorkers()[0];
+  assert.equal(await send({action:'check'}),'off');
+  await worker.evaluate(()=>{
+    globalThis.restore={fetch,now:Date.now,contains:chrome.permissions.contains};
+    globalThis.clock=Date.now();
+    Date.now=()=>clock;
+    chrome.permissions.contains=async()=>true;
+    globalThis.probes=[];
+    globalThis.working=['brogiro.lat'];
+    globalThis.fetch=async(url,{method,credentials,redirect,referrerPolicy,cache,signal})=>{
+      probes.push([url,method,credentials,redirect,referrerPolicy,cache,signal instanceof AbortSignal]);
+      const host=new URL(url).hostname;
+      if(!working.length && host==='brogiro.lat') throw Error('timeout');
+      return {ok:working.includes(host),status:working.length?302:503};
+    };
+  });
+  try {
+    const check=()=>send({action:'check'});
+    const count=()=>worker.evaluate(()=>probes.length);
+    assert.deepEqual(await Promise.all([check(),check(),check()]),Array(3).fill('brogiro.lat'));
+    assert.deepEqual(await worker.evaluate(()=>probes),
+      ['kinokino.vip','kinokino.red','brogiro.lat'].map(h=>['https://'+h+'/','HEAD','omit','manual','no-referrer','no-store',true]));
+    await load();
+    await worker.evaluate(()=>{clock+=3599999;working=[];});
+    assert.equal(await check(),'brogiro.lat');
+    assert.equal(await count(),3);
+    await worker.evaluate(()=>clock++);
+    assert.equal(await check(),'down');
+    await worker.evaluate(()=>{clock+=3599999;working=['brogiro.lat','kinokino.red'];});
+    assert.equal(await check(),'down');
+    assert.equal(await count(),6);
+    await worker.evaluate(()=>clock++);
+    assert.equal(await check(),'kinokino.red');
+    await worker.evaluate(()=>{clock+=3600000;working.push('kinokino.vip');});
+    assert.equal(await check(),'kinokino.vip');
+    assert.equal(await count(),12);
+  } finally {
+    await worker.evaluate(()=>{
+      globalThis.fetch=restore.fetch;
+      Date.now=restore.now;
+      chrome.permissions.contains=restore.contains;
+    });
+    await p.evaluate(()=>chrome.storage.local.clear());
+  }
+});
+
+test('Opt-in checks wait on fast Enter, respect a manual choice and stop in private mode',async t=>{
+  try {
+    const worker=await captureTabs(t);
+    await p.evaluate(()=>{
+      window.checks=0;
+      chrome.permissions.request=async()=>false;
+      chrome.permissions.remove=async()=>true;
+      const send=chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage=m=>{
+        if(m.action!=='check') return send(m);
+        window.checks++;
+        return new Promise(resolve=>{window.finish=resolve;});
+      };
+    });
+    await p.fill('input','kinopoisk.ru/series/1381125/?secret=yes');
+    await click('#settingsButton');
+    await click('#fallback');
+    assert.equal(await p.getAttribute('#fallback','aria-checked'),'false');
+    assert.equal(await p.evaluate(()=>checks),0);
+    await p.evaluate(()=>{chrome.permissions.request=async()=>true;});
+    await p.selectOption('#lord','mirror');
+    await click('#fallback');
+    await click('#done');
+    await p.press('input','Enter');
+    assert.equal(await p.evaluate(()=>checks),1);
+    await p.evaluate(()=>finish('down'));
+    await p.waitForFunction(()=>!opening);
+    assert.match(await p.locator('#enterSite').innerText(),/LordFilm/);
+    await click('.sources [data-provider=kinokino]');
+    await p.evaluate(()=>finish('down'));
+    await p.waitForFunction(()=>!opening);
+    await click('.open');
+    await p.evaluate(()=>finish('brogiro.lat'));
+    await p.waitForFunction(()=>!opening);
+    assert.deepEqual(await worker.evaluate(()=>targets),[
+      'https://rm.lordfilm5.pro/index.php?do=search&subaction=search&story=1381125',
+      'https://kinokino.vip/series/1381125/','https://brogiro.lat/series/1381125/'
+    ]);
+    await p.evaluate(()=>{privateWindow=true;refresh();});
+    assert.equal(await p.evaluate(()=>checks),3);
+    await p.evaluate(()=>{privateWindow=false;});
+    await click('#settingsButton');
+    await click('#fallback');
+    await click('#done');
+    await p.fill('input','kinopoisk.ru/film/326/');
+    assert.equal(await p.evaluate(()=>checks),3);
+  } finally {
+    await p.evaluate(()=>chrome.storage.local.clear());
+    await send({action:'clear'});
+  }
+});
+
+test('A later manual choice cancels the pending check even for the same card',async t=>{
+  const worker=await captureTabs(t);
+  try {
+    await p.evaluate(()=>{
+      autoSwitch=true;
+      const send=chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage=m=>m.action==='check'?new Promise(r=>window.finish=r):send(m);
+    });
+    for (const id of ['4504336','1381125']) {
+      await p.fill('input','kinopoisk.ru/series/1381125/');
+      await p.press('input','Enter');
+      if (id!=='1381125') await p.fill('input','kinopoisk.ru/film/'+id+'/');
+      await click('.sources [data-provider=lordfilm]');
+      await p.evaluate(()=>finish('brogiro.lat'));
+      await p.waitForFunction(()=>!opening && !probing);
+      assert.equal((await state()).history[0].id,id);
+    }
+    assert.deepEqual(await worker.evaluate(()=>targets),['4504336','1381125'].map(id=>
+      'https://303.lordfilm64.com/index.php?do=search&subaction=search&story='+id));
+  } finally { await send({action:'clear'}); }
+});
+
+test('A failed tab creation never records a visit and success returns only an acknowledgement',async t=>{
+  const worker=await captureTabs(t);
+  const msg={action:'open',site:'kinokino',item:card};
+  try {
+    await worker.evaluate(()=>{chrome.tabs.create=async()=>{throw Error('new tab failed');};});
+    assert.deepEqual(await send(msg),{error:'navigation'});
+    assert.equal((await state()).history.length,0);
+    await worker.evaluate(()=>{chrome.tabs.create=async()=>{};});
+    assert.deepEqual(await send(msg),{ok:true});
+    assert.equal((await state()).history[0].id,card.id);
+  } finally { await send({action:'clear'}); }
+});
+
+test('A real tab opening can close the popup before the worker saves history',async()=>{
+  const target='https://kinokino.vip/series/1381125/';
+  await ctx.route(target,route=>route.fulfill({body:'ok'}));
+  const worker=ctx.serviceWorkers()[0];
+  await worker.evaluate(()=>{
+    self.createTab=chrome.tabs.create;
+    const pause=new Promise(resolve=>{self.resumeOpen=resolve;});
+    chrome.tabs.create=async options=>{
+      const tab=await createTab(options);
+      await pause;
+      return tab;
+    };
+  });
+  let tab;
+  try {
+    const opened=ctx.waitForEvent('page');
+    await p.fill('input','kinopoisk.ru/series/1381125/');
+    await click('.open');
+    tab=await opened;
+    await tab.waitForURL(target);
+    await p.close();
+    await worker.evaluate(()=>resumeOpen());
+    p=await ctx.newPage();
+    p.on('pageerror',error=>pageErrors.push(error.message));
+    await load();
+    await p.waitForFunction(async()=> (await chrome.runtime.sendMessage({action:'read'})).state.history.length===1);
+    assert.deepEqual((await state()).history.map(item=>item.id),['1381125']);
+  } finally {
+    await worker.evaluate(()=>{chrome.tabs.create=createTab;resumeOpen();});
+    await ctx.unroute(target);
+    await tab?.close();
+    await send({action:'clear'});
+  }
+});
+
+test('LordFilm uses saved titles and requires an explicit choice for unknown short IDs',async t=>{
+  const worker=await captureTabs(t);
+  const item={type:'film',id:'326'};
+  try {
+    await p.fill('input','kinopoisk.ru/film/326/');
+    await click('.sources [data-provider=lordfilm]');
+    await p.locator('#shortId').waitFor();
+    assert.equal((await state()).history.length,0);
+    await click('#byNumber');
+    await p.waitForFunction(()=>!opening);
+    await send({action:'save',item:{...item,title:'Побег из Шоушенка'}});
+    await click('.sources [data-provider=lordfilm]');
+    await p.waitForFunction(()=>!opening);
+    assert.deepEqual((await worker.evaluate(()=>targets)).map(u=>new URL(u).searchParams.get('story')),
+      ['326','Побег из Шоушенка']);
+  } finally {
+    await send({action:'unsave',item});
+    await send({action:'clear'});
+  }
+});
+
+test('Interrupted checks and rejected HEAD requests keep the hour limit without forcing LordFilm',async()=>{
+  const worker=ctx.serviceWorkers()[0];
+  await worker.evaluate(()=>{
+    self.originalCheck={fetch,contains:chrome.permissions.contains};
+    chrome.permissions.contains=async()=>true;
+    self.count=0;
+    self.fetch=async()=>{count++;return {ok:false,status:405};};
+  });
+  try {
+    await p.evaluate(()=>chrome.storage.local.set({kinoCheck:{at:Date.now()-4000,status:'interrupted'}}));
+    assert.equal(await send({action:'check'}),'interrupted');
+    assert.equal(await worker.evaluate(()=>count),0);
+    await p.evaluate(()=>chrome.storage.local.set({kinoCheck:{at:Date.now()-3600001,status:'interrupted'}}));
+    assert.equal(await send({action:'check'}),'unknown');
+    assert.equal(await send({action:'check'}),'unknown');
+    assert.equal(await worker.evaluate(()=>count),3);
+  } finally {
+    await worker.evaluate(()=>{self.fetch=originalCheck.fetch;chrome.permissions.contains=originalCheck.contains;});
+    await p.evaluate(()=>chrome.storage.local.clear());
+  }
+});
+
+test('A theme change after a failed read preserves provider settings and avoids redundant checks',async()=>{
+  try {
+    const stored=await p.evaluate(async()=>{
+      const local=chrome.storage.local;
+      await local.set({only:'lordfilm',site:'mirror',lord:'mirror'});
+      const get=local.get;
+      local.get=async()=>{local.get=get;throw Error('offline');};
+      let save;
+      await Kino.bindSettings(document.createElement('span'),false,document.createElement('span'),
+        (_,change)=>{save=change;});
+      await save({theme:'light'});
+      return local.get(null);
+    });
+    assert.deepEqual(stored,{only:'lordfilm',site:'mirror',lord:'mirror',theme:'light'});
+    await p.evaluate(()=>chrome.storage.local.clear());
+    await load();
+    await p.fill('input','kinopoisk.ru/film/326/');
+    await p.evaluate(()=>{
+      autoSwitch=true;
+      window.originalButton=$('#results .sources button');
+      window.checks=0;
+      const send=chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage=m=>m.action==='check'?(checks++,Promise.resolve('down')):send(m);
+    });
+    await click('#settingsButton');
+    await click('#themes [data-theme=dark]');
+    await p.waitForFunction(async()=>(await chrome.storage.local.get('theme')).theme==='dark');
+    await click('#done');
+    assert.deepEqual(await p.evaluate(()=>[checks,originalButton.isConnected]),[0,true]);
+  } finally { await p.evaluate(()=>chrome.storage.local.clear()); }
+});
+
+test('A pasted link reuses only the matching tab title and preserves saved metadata',async()=>{
+  const found=await p.evaluate(async()=>{
+    const url='https://www.kinopoisk.ru/film/326/';
+    chrome.tabs.sendMessage=async()=>{throw Error('Tab loaded before installation');};
+    currentItem=await currentCard({id:42,url,title:'Побег из Шоушенка (1994) — Кинопоиск'});
+    const paste=link=>{
+      input.value=link;
+      refresh();
+      return new URL(Kino.target(records[0],'lordfilm')).searchParams.get('story');
+    };
+    const queries=[paste(url+'?private=test'),paste(url.replace('film','series')),paste(url.replace('326','435'))];
+    await change('save',{item:{type:'film',id:'326',years:'1994'}});
+    queries.push(paste(url),records[0].years);
+    await change('unsave',{item:currentItem});
+    return queries;
+  });
+  assert.deepEqual(found,['Побег из Шоушенка','326','435','Побег из Шоушенка','1994']);
+});
+
+test('Site storage errors are visible, separate from library errors and cleared on recovery',async()=>{
+  await p.evaluate(()=>{
+    const local=chrome.storage.local;
+    const save=local.set;
+    local.set=async()=>{local.set=save;throw Error('Quota');};
+  });
+  await click('#settingsButton');
+  await p.selectOption('#site','lordfilm');
+  await p.locator('#siteWarning').waitFor();
+  assert.match(await p.locator('#siteWarning').innerText(),/временн/);
+  assert.equal(await p.inputValue('#site'),'lordfilm');
+  await click('#done');
+  await failRead();
+  assert.ok(await p.isVisible('#warning'));
+  assert.ok(await p.isVisible('#siteWarning'));
+  await click('#retryLists');
+  await p.waitForFunction(()=>ready);
+  assert.ok(await p.isVisible('#siteWarning'));
+  await click('#settingsButton');
+  await p.selectOption('#site','kinokino');
+  await p.waitForFunction(async()=>(await chrome.storage.local.get('site')).site==='kinokino');
+  assert.ok(await p.isHidden('#siteWarning'));
+  await p.evaluate(()=>chrome.storage.local.clear());
+  await p.evaluate(async()=>{
+    chrome.storage.local.get=async()=>{throw Error('Read error');};
+    await Kino.bindSettings(document.createElement('div'),false,$('#siteWarning'),()=>{});
+  });
+  assert.match(await p.locator('#siteWarning').innerText(),/прочитать/);
+});
+
+for (const stage of ['fresh','header before URL','old header','old canonical','missing header']) {
+  test('Same-document navigation records the live card with '+stage,async()=>{
+    const tab=await ctx.newPage();
+    try {
+      await tab.route('https://www.kinopoisk.ru/**',route=>route.fulfill({
+        contentType:'text/html; charset=utf-8',
+        body:'<title>Побег из Шоушенка (фильм, 1994) — Кинопоиск</title><link rel="canonical" href="/film/326/"><h1>Побег из Шоушенка (1994)</h1>'}));
+      await tab.route('https://303.lordfilm64.com/**',route=>route.fulfill({body:'ok'}));
+      await p.evaluate(()=>chrome.storage.local.set({site:'lordfilm'}));
+      await tab.goto('https://www.kinopoisk.ru/film/326/');
+      const host=tab.locator('#kinokino-shortcut');
+      await host.waitFor();
+      await tab.evaluate(stage=>{
+        const h1=document.querySelector('h1');
+        if(stage==='header before URL') h1.textContent='Зеленая миля (1999)';
+        history.pushState({},'','/film/435/');
+        if(stage!=='old canonical') document.querySelector('link').href=location.href;
+        if(stage==='fresh'||stage==='old canonical') h1.textContent='Зеленая миля (1999)';
+        if(stage==='missing header') h1.remove();
+        return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+      },stage);
+      const card=await p.evaluate(async()=>{
+        const [live]=await chrome.tabs.query({url:'https://www.kinopoisk.ru/film/435/'});
+        return currentCard(live);
+      });
+      const expected=stage==='fresh'||stage==='header before URL'?'Зеленая миля (1999)':'';
+      assert.equal(card.title,expected);
+      const height=(await host.boundingBox()).height;
+      await host.click();
+      if (!expected) {
+        await tab.waitForFunction(h=>document.querySelector('#kinokino-shortcut').getBoundingClientRect().height>h,height);
+        await host.click({position:{x:45,y:20}});
+      }
+      await tab.waitForURL(u=>u.host==='303.lordfilm64.com');
+      assert.equal(new URL(tab.url()).searchParams.get('story'),expected?'Зеленая миля':'435');
+      const {history}=await state();
+      assert.equal(history.length,1);
+      assert.equal(history[0].id,'435');
+      assert.equal(history[0].title,expected);
+    } finally {
+      await tab.close();
+      await p.evaluate(()=>chrome.storage.local.clear());
+      await send({action:'clear'});
+    }
+  });
+}
+
+test('The page and popup share one selector and short IDs use a clean movie title',async()=>{
+  const tab=await ctx.newPage();
+  try {
+    await tab.route('https://www.kinopoisk.ru/**',route=>route.fulfill({
+      contentType:'text/html; charset=utf-8',body:'<h1>Побег из Шоушенка (1994)</h1>'}));
+    await tab.route('https://rm.lordfilm5.pro/**',route=>route.fulfill({body:'ok'}));
+    await click('#settingsButton');
+    await p.selectOption('#lord','mirror');
+    await click('#done');
+    await tab.goto('https://www.kinopoisk.ru/film/326/?private=test');
+    await tab.locator('#kinokino-shortcut').waitFor();
+    await tab.keyboard.press('Tab');
+    await tab.keyboard.press('Tab');
+    await tab.keyboard.press('ArrowDown');
+    await p.waitForFunction(()=>prefs.primary.id==='mirror');
+    await tab.locator('#kinokino-shortcut').click();
+    await tab.waitForURL(url=>url.hostname==='rm.lordfilm5.pro');
+    const url=new URL(tab.url());
+    assert.equal(url.searchParams.get('story'),'Побег из Шоушенка');
+    assert.equal(url.searchParams.has('private'),false);
+    assert.equal(await tab.evaluate(()=>document.referrer),'');
+    assert.equal((await state()).history[0].id,'326');
+  } finally {
+    await tab.close();
+    await p.evaluate(()=>chrome.storage.local.clear());
+    await send({action:'clear'});
+  }
+});
+
 test('The page button records the current card and opens only the normalized target', async () => {
   const tab=await ctx.newPage();
   try {
     await tab.route('https://www.kinopoisk.ru/**',route=>route.fulfill({
       contentType:'text/html; charset=utf-8',body:'<h1>Проверка</h1>'}));
-    await tab.route('https://www.kinokino.vip/**',route=>route.fulfill({body:'ok'}));
+    await tab.route('https://kinokino.vip/**',route=>route.fulfill({body:'ok'}));
+    await p.evaluate(()=>chrome.storage.local.set({site:'lordfilm'}));
     await tab.goto('https://www.kinopoisk.ru/series/99/?private=test');
+    const host=tab.locator('#kinokino-shortcut');
+    await host.waitFor();
+    const oldWidth=(await host.boundingBox()).width;
+    await click('#settingsButton');
+    await p.selectOption('#site','kinokino');
+    await tab.waitForFunction(w=>document.querySelector('#kinokino-shortcut').getBoundingClientRect().width!==w,oldWidth);
     await tab.locator('#kinokino-shortcut').click();
-    await tab.waitForURL('https://www.kinokino.vip/series/99/');
+    await tab.waitForURL('https://kinokino.vip/series/99/');
     assert.equal(await tab.evaluate(()=>document.referrer),'');
     const [item]=(await state()).history;
     assert.equal(item.title,'Проверка');
@@ -471,6 +966,7 @@ test('The page button records the current card and opens only the normalized tar
     assert.equal(item.id,'99');
   } finally {
     await tab.close();
+    await p.evaluate(()=>chrome.storage.local.clear());
     await send({action:'clear'});
   }
 });

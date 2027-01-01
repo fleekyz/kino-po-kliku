@@ -1,16 +1,114 @@
 'use strict';
 
 globalThis.Kino = (() => {
-  function key({type, id}) {
+  function key(item) {
+    if (!item) return null;
+    const {type,id} = item;
     if (!['series','film'].includes(type) ||
         !(typeof id === 'string' || Number.isSafeInteger(id)) ||
         !/^[1-9]\d{0,14}$/.test(id)) return null;
     return type + '/' + id;
   }
 
-  function target(item) {
-    const path = item && key(item);
-    return path ? 'https://www.kinokino.vip/' + path + '/' : null;
+  const kinoHosts = ['kinokino.vip','kinokino.red','brogiro.lat'];
+  const sites = [
+    {id:'lordfilm', name:'LordFilm', host:'303.lordfilm64.com', action:'Найти на LordFilm'},
+    {id:'mirror', name:'LordFilm', host:'rm.lordfilm5.pro', action:'Найти на LordFilm'},
+    {id:'kinokino', name:'KinoKino', host:kinoHosts[0], action:'Открыть на KinoKino'}
+  ];
+
+  function lordQuery(item) {
+    // LordFilm also matches parts of longer IDs. Prefer a title for short numbers.
+    const id = String(item.id);
+    if (id.length >= 6) return id;
+    const title = cardTitle(item.title).replace(/\s+\((?:фильм|сериал|мини-сериал|мультсериал|мультфильм|аниме|\d{4})(?=[\s,)]).*$/iu,'').trim();
+    return title.length >= 3 && isTitle(title) ? title : null;
+  }
+
+  function target(item, siteId, checkedHost) {
+    const path = key(item);
+    const site = sites.find(s => s.id === siteId);
+    if (!path || !site) return null;
+    const host = site.id === 'kinokino' && kinoHosts.includes(checkedHost) ? checkedHost : site.host;
+    const origin = 'https://' + host;
+    if (site.id === 'kinokino') return origin + '/' + path + '/';
+    const url = new URL('/index.php?do=search&subaction=search',origin);
+    url.searchParams.set('story',lordQuery(item) || item.id);
+    return url.href;
+  }
+
+  async function navigate({item,site,host,sourceTab,allowShort}) {
+    const url = target(item,site,host);
+    if (!url) return {error:'invalid'};
+    if (site !== 'kinokino' && !allowShort && !lordQuery(item)) return {error:'short'};
+    if (sourceTab) {
+      const tab = await chrome.tabs.get(sourceTab.id);
+      if (tab.pendingUrl || !tab.url || tab.url !== sourceTab.url ||
+          key(parseLink(tab.url)) !== key(item)) return {error:'changed'};
+      await chrome.tabs.update(tab.id, {url});
+    } else await chrome.tabs.create({url});
+    return {ok:true};
+  }
+
+  function preferences(raw) {
+    const theme = ['light','dark'].includes(raw.theme) ? raw.theme : 'auto';
+    const only = ['kinokino','lordfilm'].includes(raw.only) ? raw.only : 'both';
+    // Older builds stored the chosen LordFilm address in "site".
+    const lord = raw.site === 'mirror' || (raw.site !== 'lordfilm' && raw.lord === 'mirror') ? 'mirror' : 'lordfilm';
+    const enabled = [];
+    if (only !== 'lordfilm') enabled.push(sites.find(s => s.id === 'kinokino'));
+    if (only !== 'kinokino') enabled.push(sites.find(s => s.id === lord));
+    const primary = enabled.find(s => s.id === raw.site) || enabled[0];
+    return {theme,only,lord,enabled,primary};
+  }
+
+  async function bindSettings(root, privateWindow, notice, render) {
+    const media = window.matchMedia('(prefers-color-scheme: light)');
+    const keys = ['site','only','lord','theme'];
+    let values;
+    let prefs;
+    function applyTheme() {
+      root.setAttribute('data-theme',prefs.theme === 'auto' ? (media.matches ? 'light' : 'dark') : prefs.theme);
+    }
+    function show(raw, warning = '') {
+      const next = preferences(raw);
+      if (prefs && prefs.theme === next.theme && prefs.only === next.only &&
+          prefs.lord === next.lord && prefs.primary === next.primary && notice.textContent === warning) return;
+      prefs = next;
+      notice.textContent = warning;
+      applyTheme();
+      render(prefs,change);
+    }
+    async function change(patch) {
+      if (!privateWindow && !values) {
+        values = await chrome.storage.local.get(keys).catch(() => null);
+        if (values) show(values);
+      }
+      const raw = {...prefs,site:prefs.primary.id,...patch};
+      show(raw);
+      if (privateWindow) return;
+      // Only a provider change can require moving the default to a visible site.
+      if (!values) {
+        notice.textContent = 'Не удалось прочитать настройки. Изменения временные.';
+        return;
+      }
+      if (patch.only && prefs.primary.id !== raw.site) patch.site = prefs.primary.id;
+      try { await chrome.storage.local.set(patch); }
+      catch {
+        notice.textContent = 'Не удалось сохранить настройки. Изменения временные.';
+      }
+    }
+    if (privateWindow) show({});
+    else {
+      values = await chrome.storage.local.get(keys).catch(() => null);
+      show(values || {}, values ? '' : 'Не удалось прочитать настройки. Используются исходные значения.');
+      chrome.storage.local.onChanged.addListener(changes => {
+        if (!values || !keys.some(key => changes[key])) return;
+        for (const key of keys) if (changes[key]) values[key] = changes[key].newValue;
+        show(values);
+      });
+    }
+    media.addEventListener('change',applyTheme);
   }
 
   function parseLink(value) {
@@ -134,6 +232,7 @@ globalThis.Kino = (() => {
       .replace(/\s+/g,' ').trim().slice(0,200);
   }
 
-  return {parseLink, isTitle, key, target, missingFields, appendCards, suggestions, search,
+  const checkPermission = {origins:kinoHosts.map(host => 'https://' + host + '/*')};
+  return {parseLink, isTitle, key, target, lordQuery, navigate, preferences, bindSettings, kinoHosts, checkPermission, missingFields, appendCards, suggestions, search,
     cardTitle, posterUrl, loadPoster, thumbnail};
 })();

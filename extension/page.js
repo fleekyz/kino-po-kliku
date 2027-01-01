@@ -6,34 +6,74 @@
   const shadow = host.attachShadow({mode:'closed'});
   const css = document.createElement('style');
   css.textContent = `
-    :host { all: initial; display: block; margin: 16px 0 0; width: fit-content; }
+    :host { all: initial; display: grid; grid-auto-flow: column; margin: 16px 0 0; width: fit-content; color-scheme: dark; }
     :host([data-floating]) { position: fixed; bottom: 24px; right: 24px; z-index: 9999; }
-    button { display: inline-flex; height: 46px; padding: 0 20px; align-items: center;
-        border: none; cursor: pointer;
-        gap: 10px; white-space: nowrap; border-radius: 30px;
+    button, label { display: inline-flex; height: 46px; align-items: center;
+        border: none; cursor: pointer; white-space: nowrap;
         font: 600 15px/1 "Segoe UI", Arial, sans-serif;
         text-decoration: none; background: #1b1b20; color: white;
-        box-shadow: 0 2px 6px #0002; transition: background .15s, transform .15s; }
+        transition: background .15s; }
+    button { border-radius: 30px 0 0 30px; gap: 10px; padding: 0 15px 0 20px; }
+    label { position: relative; border-radius: 0 30px 30px 0; width: 42px; justify-content: center; }
+    label[hidden] { display: none; }
+    button:has(+ label[hidden]) { border-radius: 30px; padding-right: 20px; }
+    label::before { content: ''; position: absolute; left: 0; height: 22px; border-left: 1px solid; opacity: .25; }
+    label::after { content: ''; width: 7px; height: 7px; margin: -4px 4px 0 0;
+        border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+    select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+    [role=alert]:empty { display: none; }
+    [role=alert] { grid-row: 2; grid-column: 1 / span 2; width: 0; min-width: 100%; box-sizing: border-box;
+        margin-top: 6px; padding: 6px 12px; border-radius: 12px;
+        background: #1b1b20; color: #ffe1a3; font: 13px/1.35 "Segoe UI", Arial, sans-serif; }
     button::before { content: ''; width: 14px; height: 16px; background: #c5f65b;
         clip-path: polygon(0 0,100% 50%,0 100%); }
-    button:hover { background: #34343b; transform: translateY(-1px); }
-    @media (prefers-color-scheme: light) {
-      button { background: #c5f65b; color: #191b15; }
-      button::before { background: currentColor; }
-      button:hover { background: #d3ff72; }
-    }
+    button:hover, label:hover { background: #34343b; }
+    :host([data-theme=light]) { color-scheme: light; }
+    :host([data-theme=light]) :is(button,label) { background: #c5f65b; color: #191b15; }
+    :host([data-theme=light]) button::before { background: currentColor; }
+    :host([data-theme=light]) :is(button,label):hover { background: #d3ff72; }
     button:active { transform: translateY(1px); }
-    button:focus-visible { outline: 3px solid #769f12; outline-offset: 3px; }
+    button:focus-visible, label:focus-within { outline: 3px solid #769f12; outline-offset: 3px; }
   `;
   const button = document.createElement('button');
   button.type = 'button';
-  button.textContent = 'Открыть на KinoKino';
-  shadow.append(css, button);
-  let destination = null;
+  const label = document.createElement('label');
+  const select = document.createElement('select');
+  select.setAttribute('aria-label','Где открыть фильм или сериал');
+  label.append(select);
+  const notice = document.createElement('span');
+  notice.setAttribute('role','alert');
+  shadow.append(css, button, label, notice);
+  let cardKey = null;
+  let lastTitle = '';
+  let staleTitle = null;
+  let site;
+  let shortWarning;
+  Kino.bindSettings(host,chrome.extension.inIncognitoContext,notice,({primary,enabled},change) => {
+    site = primary;
+    button.textContent = site.action;
+    button.title = site.host;
+    label.hidden = enabled.length === 1;
+    select.replaceChildren(...enabled.map(s => new Option(s.name + ' · ' + s.host,s.id)));
+    select.value = site.id;
+    select.onchange = () => change({site:select.value});
+  });
+  // During same-document navigation the tab title can lag behind both the URL and h1.
+  const heading = () => Kino.cardTitle(document.querySelector('h1')?.textContent ||
+    (staleTitle === null ? document.title : ''));
+
+  function pageDetails() {
+    lastTitle = heading();
+    const urls = [document.querySelector('link[rel="canonical"]')?.href,
+      document.querySelector('meta[property="og:url"]')?.content];
+    // The address can change before the heading or the metadata. Use only the ID then.
+    if ((staleTitle !== null && (!lastTitle || lastTitle === staleTitle)) ||
+        urls.some(url => url && Kino.key(Kino.parseLink(url)) !== cardKey))
+      return {title:'',poster:null};
+    return {title:lastTitle,poster:pagePoster()};
+  }
+
   function pagePoster() {
-    const canonical = document.querySelector('link[rel="canonical"]')?.href ||
-      document.querySelector('meta[property="og:url"]')?.content;
-    if (canonical && Kino.target(Kino.parseLink(canonical)) !== destination) return null;
     const header = document.querySelector('h1')?.closest('[class*="styles_header__"]');
     for (const candidate of [
       document.querySelector('meta[property="og:image"]')?.content,
@@ -50,9 +90,9 @@
   const pending = new Map();
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
-    if (message?.type === 'kinokino-poster') {
-      if (destination && message.target === destination && Kino.target(Kino.parseLink(location.href)) === destination)
-        reply({poster:pagePoster()});
+    if (message?.type === 'kinokino-card') {
+      const matches = cardKey && message.key === cardKey && Kino.key(Kino.parseLink(location.href)) === cardKey;
+      reply(matches ? pageDetails() : null);
       return;
     }
     if (location.origin !== 'https://www.kinopoisk.ru' || message?.type !== 'kinokino-more' ||
@@ -83,22 +123,27 @@
     event.stopImmediatePropagation();
     if (!event.isTrusted || event.defaultPrevented || !host.isConnected) return;
     const card = Kino.parseLink(location.href);
-    if (!card || !destination || Kino.target(card) !== destination || button.disabled) return;
-    const url = destination;
-    button.disabled = true;
-    try {
-      if (!chrome.extension.inIncognitoContext) {
-        card.title = Kino.cardTitle(document.querySelector('h1')?.textContent || document.title);
-        card.poster = pagePoster();
-        await Promise.race([
-          chrome.runtime.sendMessage({action:'visit', item:card}),
-          new Promise(resolve => setTimeout(resolve, 900))
-        ]);
-      }
-    } catch { /* Navigation still works if local storage is unavailable. */ }
-    button.disabled = false;
-    const current = Kino.parseLink(location.href);
-    if (!current || Kino.target(current) !== url || !host.isConnected) return;
+    if (!card || Kino.key(card) !== cardKey || button.disabled || !site) return;
+    Object.assign(card, pageDetails());
+    const allowShort = shortWarning === cardKey;
+    const warnShort = () => {
+      shortWarning = Kino.key(card);
+      notice.textContent = 'Короткий номер может дать неточные результаты. Нажмите ещё раз для поиска по номеру.';
+    };
+    if (!chrome.extension.inIncognitoContext) {
+      button.disabled = true;
+      try {
+        const result = await chrome.runtime.sendMessage({action:'open',item:card,site:site.id,allowShort});
+        if (Kino.key(card) !== cardKey) return;
+        if (result?.error === 'short') warnShort();
+        else if (!result?.ok) notice.textContent = 'Не удалось открыть карточку. Обновите страницу.';
+      } catch { notice.textContent = 'Обновите страницу и повторите переход.'; }
+      finally { button.disabled = false; }
+      return;
+    }
+    if (site.id !== 'kinokino' && !allowShort && !Kino.lordQuery(card)) return warnShort();
+    const url = Kino.target(card,site.id);
+    if (!url) return;
     // Keep the link outside the shared page DOM, with an explicit target and no referrer.
     const link = document.createElement('a');
     link.href = url;
@@ -110,11 +155,18 @@
 
   function update() {
     const current = Kino.parseLink(location.href);
-    destination = current && Kino.target(current);
+    const next = Kino.key(current);
+    if (shortWarning && shortWarning !== next) {
+      shortWarning = null;
+      notice.textContent = '';
+    }
+    if (cardKey && cardKey !== next) staleTitle = lastTitle;
+    cardKey = next;
     if (!current || !document.body) {
       host.remove();
       return;
     }
+    lastTitle = heading();
     const actions = [...document.querySelectorAll('[class*="styles_header__"] > [class*="styles_buttons__"]')]
       .find(node => node.getClientRects().length);
     if (actions) {
@@ -142,8 +194,8 @@
     if (host.isConnected && !host.getClientRects().length) refresh();
   }).observe(host);
   new MutationObserver(() => {
-    if (previous !== location.pathname || (destination &&
-        (!host.isConnected || host.hasAttribute('data-floating')))) refresh();
+    if (previous !== location.pathname || (cardKey &&
+        (!host.isConnected || host.hasAttribute('data-floating') || !lastTitle || lastTitle === staleTitle))) refresh();
   }).observe(document.documentElement, {subtree:true, childList:true});
   window.navigation?.addEventListener('currententrychange', refresh);
   window.addEventListener('pageshow', refresh);

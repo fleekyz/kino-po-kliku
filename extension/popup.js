@@ -6,6 +6,7 @@ const statusText = $('#status');
 const list = $('#results');
 let currentTab;
 let currentItem;
+let prefs;
 let timer;
 let request;
 let selected = -1;
@@ -20,7 +21,7 @@ let favorites = new Map();
 let recent = new Map();
 let privateWindow = Boolean(chrome.extension.inIncognitoContext);
 let ready = false;
-let opening = false;
+let opening;
 let savedSearch;
 let expansion;
 const queries = {search:'', favorites:'', history:''};
@@ -112,11 +113,11 @@ function warn(text) {
 }
 
 async function change(action, data = {}) {
-  if (privateWindow || (!ready && action !== 'read' && action !== 'visit')) return false;
+  if (privateWindow || (!ready && action !== 'read')) return false;
   const item = data.item;
   let timeout;
   try {
-    if ((action === 'save' || action === 'visit') && !posterKeys.has(Kino.key(item)))
+    if (action === 'save' && !posterKeys.has(Kino.key(item)))
       data.thumbnail = Kino.thumbnail(images.get(item));
     const response = await Promise.race([
       chrome.runtime.sendMessage({action, ...data}),
@@ -146,7 +147,6 @@ async function change(action, data = {}) {
     ready = false;
     $('#retryLists').hidden = false;
     warn('Не удалось подтвердить состояние списков. Обновите их перед изменениями.');
-    if (action === 'visit') chrome.action.setBadgeText({text:'!'});
     if (view !== 'search') showLibrary(0);
     else refreshVisibleSaves();
     return false;
@@ -241,6 +241,7 @@ function updatePager() {
 }
 
 function display(index) {
+  cancelChoice();
   page = index;
   selected = -1;
   list.replaceChildren();
@@ -335,26 +336,62 @@ function span(cls, text) {
   return part;
 }
 
-async function openItem(item, sourceTab) {
-  const url = Kino.target(item);
-  if (!url || opening) return;
-  opening = true;
+let autoSwitch = false;
+let probing;
+function canSwitch() {
+  return !privateWindow && prefs?.only === 'both' && prefs.primary.id === 'kinokino';
+}
+
+async function checkedHost() {
+  if (!autoSwitch || !canSwitch()) return;
+  const label = $('#enterSite');
+  label.textContent = 'Проверяем KinoKino…';
+  probing ??= chrome.runtime.sendMessage({action:'check'}).catch(() => 'unknown')
+    .finally(() => { probing = null; });
+  const status = await probing;
+  if (!autoSwitch || !canSwitch()) return;
+  label.textContent = status === 'interrupted' ? 'KinoKino · проверка прервана' :
+    status === 'unknown' ? 'KinoKino · нет данных' :
+    status === 'down' ? 'LordFilm · резервный сайт' :
+    Kino.kinoHosts.includes(status) ? status : 'KinoKino';
+  label.title = status === 'interrupted' ? 'Можно выбрать сайт вручную. Повторная проверка через час после начала предыдущей.' :
+    status === 'unknown' ? 'Проверка не дала точного ответа' : '';
+  return status;
+}
+
+function cancelChoice() {
+  if (!opening?.sent) opening = null;
+  $('#shortId').hidden = true;
+}
+
+async function openItem(item, sourceTab, destination, allowShort = false) {
+  if (opening?.sent) return;
+  cancelChoice();
+  const choice = opening = {};
   try {
-    // Opening the tab can destroy the popup immediately. Commit the choice first.
-    if (!privateWindow) await change('visit', {item});
-    if (sourceTab) {
-      const tab = await chrome.tabs.get(sourceTab.id);
-      if (tab.pendingUrl || !tab.url || tab.url !== sourceTab.url) {
-        statusText.textContent = 'Страница изменилась. Откройте расширение заново.';
-        return;
-      }
-      await chrome.tabs.update(sourceTab.id, {url});
-    } else await chrome.tabs.create({url});
-    window.close();
+    const host = !destination || destination.id === 'kinokino' ? await checkedHost() : null;
+    if (opening !== choice || (destination && !prefs.enabled.includes(destination))) return;
+    const site = destination?.id || (host === 'down' ? prefs.lord : prefs?.primary.id);
+    const message = {action:'open',item,site,host,allowShort};
+    if (sourceTab) message.sourceTab = {id:sourceTab.id,url:sourceTab.url};
+    if (!privateWindow && !posterKeys.has(Kino.key(item))) message.thumbnail = Kino.thumbnail(images.get(item));
+    choice.sent = true;
+    const result = privateWindow ? await Kino.navigate(message) : await chrome.runtime.sendMessage(message);
+    if (result?.ok) return window.close();
+    if (result?.error === 'changed') {
+      statusText.textContent = 'Страница изменилась. Откройте расширение заново.';
+    } else if (result?.error === 'short') {
+      const target = prefs.enabled.find(s => s.id === site);
+      if (!target || (!records.slice(page * pageSize,(page + 1) * pageSize).includes(item) &&
+          (item !== currentItem || $('#current').hidden))) return;
+      $('#shortId').hidden = false;
+      $('#byNumber').textContent = 'Искать по номеру ' + item.id;
+      $('#byNumber').onclick = () => openItem(item,sourceTab,target,true);
+    } else throw Error('Navigation failed');
   } catch {
     statusText.textContent = 'Не удалось открыть вкладку. Попробуйте ещё раз.';
   } finally {
-    opening = false;
+    if (opening === choice) opening = null;
   }
 }
 
@@ -366,6 +403,29 @@ function select(index) {
     row.classList.add('selected');
     row.scrollIntoView({block:'nearest'});
   }
+}
+
+function siteButtons(container, item, sourceTab) {
+  container.replaceChildren();
+  for (const site of prefs?.enabled || []) {
+    const button = document.createElement('button');
+    const provider = site.id === 'kinokino' ? 'kinokino' : 'lordfilm';
+    button.dataset.provider = provider;
+    const icon = $('#resources [data-provider="'+provider+'"] svg').cloneNode(true);
+    button.append(icon,site.name);
+    button.title = provider === 'kinokino' && autoSwitch && canSwitch() ?
+      'Открыть на доступном адресе KinoKino' : site.action + ' · ' + site.host;
+    button.setAttribute('aria-label',site.action + ' — ' + (item.title || item.id));
+    button.onclick = () => openItem(item,sourceTab,site);
+    container.append(button);
+  }
+}
+
+function updateRow(row,item) {
+  if (!prefs) return;
+  row.querySelector('.open').title = (item.title || item.id) + ' · ' +
+    (autoSwitch && canSwitch() ? 'KinoKino или LordFilm при сбое' : prefs.primary.action);
+  siteButtons(row.querySelector('.sources'),item);
 }
 
 function showResults(items) {
@@ -384,9 +444,9 @@ function showResults(items) {
     details.append(span('title', item.title || kind + ' № ' + item.id), span('meta', meta));
     open.append(cover, details);
     if (item.rating && view !== 'history') open.append(span('rating', item.rating));
-    open.title = 'Открыть на KinoKino в новой вкладке';
     open.onclick = () => openItem(item);
-    row.append(open);
+    row.append(open,span('sources',''));
+    updateRow(row,item);
     if (!privateWindow) row.append(saveButton(item));
     if (view === 'history') {
       const remove = document.createElement('button');
@@ -403,6 +463,7 @@ function showResults(items) {
     list.append(row);
   }
   $('footer').hidden = !items.length;
+  if (items.length) checkedHost();
 }
 
 async function search(query) {
@@ -427,6 +488,7 @@ async function search(query) {
 }
 
 function refresh() {
+  cancelChoice();
   clearTimeout(timer);
   request?.abort();
   request = null;
@@ -440,6 +502,10 @@ function refresh() {
   const query = input.value.trim();
   $('#clear').hidden = !input.value;
   $('#current').hidden = view !== 'search' || Boolean(query) || !currentItem;
+  if (!$('#current').hidden) {
+    siteButtons($('#current .sources'),currentItem,currentTab);
+    checkedHost();
+  }
   if (!$('#current').hidden && !privateWindow) $('#currentSave').replaceChildren(saveButton(currentItem));
   $('#confirmation').hidden = true;
   $('#historyTools').hidden = true;
@@ -448,7 +514,9 @@ function refresh() {
   const link = Kino.parseLink(query);
   if (link) {
     savedSearch = null;
-    records = [savedCards(link)[0] || link];
+    const item = savedCards(link)[0] || link;
+    records = [!item.title && currentItem?.title && Kino.key(currentItem) === Kino.key(link)
+      ? {...item, title:currentItem.title} : item];
     return display(0);
   }
   if (savedSearch) {
@@ -459,7 +527,7 @@ function refresh() {
     return display(index);
   }
   if (!query) {
-    if (!currentItem) statusText.textContent = 'Найдите фильм или сериал, чтобы открыть его на KinoKino в новой вкладке.';
+    if (!currentItem) statusText.textContent = 'Введите название фильма или сериала и выберите сайт под нужной карточкой.';
     return;
   }
   if (!Kino.isTitle(query)) {
@@ -493,11 +561,87 @@ $('#confirmClear').onclick = async () => {
   $('#confirmClear').disabled = false;
   if (cleared && view === 'history') clearInput();
 };
-$('#go').onclick = () => openItem(currentItem, currentTab);
+function toggleSettings() {
+  cancelChoice();
+  const show = $('#settings').hidden;
+  $('#settings').hidden = !show;
+  $('main').hidden = show;
+  $('h1').hidden = show;
+  $('#settingsTitle').hidden = !show;
+  const button = $('#settingsButton');
+  button.setAttribute('aria-expanded',String(show));
+  button.title = show ? 'Закрыть настройки' : 'Настройки';
+  button.setAttribute('aria-label',button.title);
+  if (show) $('#themes [aria-pressed=true]').focus();
+  else input.focus({preventScroll:true});
+}
+$('#settingsButton').onclick = $('#done').onclick = toggleSettings;
+
+function showSwitch() {
+  $('#fallback').setAttribute('aria-checked',String(autoSwitch));
+  $('#fallback').hidden = privateWindow;
+  $('#fallback').disabled = !canSwitch() && !autoSwitch;
+  $('#checkNote').hidden = !canSwitch();
+  $('#paused').hidden = privateWindow || canSwitch();
+  $('#enterSite').textContent = prefs.primary.name;
+  $('#enterSite').title = '';
+  if (list.children.length || !$('#current').hidden) checkedHost();
+  if (!$('#current').hidden) siteButtons($('#current .sources'),currentItem,currentTab);
+  for (const [i,row] of Array.from(list.children).entries()) updateRow(row,records[page * pageSize + i]);
+}
+
+$('#fallback').onclick = async () => {
+  const button = $('#fallback');
+  button.disabled = true;
+  try {
+    const granted = autoSwitch ? await chrome.permissions.remove(Kino.checkPermission)
+      : await chrome.permissions.request(Kino.checkPermission);
+    if (granted) autoSwitch = !autoSwitch;
+    $('#siteWarning').textContent = granted ? '' : 'Разрешение не изменено. Можно выбрать сайт вручную.';
+    showSwitch();
+  } catch {
+    $('#siteWarning').textContent = 'Не удалось изменить доступ к KinoKino.';
+  } finally { button.disabled = !canSwitch() && !autoSwitch; }
+};
+
+function showSettings(next,change) {
+  const previous = prefs;
+  prefs = next;
+  const {theme,only,lord,primary,enabled} = prefs;
+  for (const button of $('#themes').children) {
+    button.setAttribute('aria-pressed',String(theme === button.dataset.theme));
+    button.onclick = () => change({theme:button.dataset.theme});
+  }
+  if (previous && previous.only === only && previous.primary === primary && previous.lord === lord) return;
+  cancelChoice();
+  for (const button of $('#resources').children) {
+    const provider = button.dataset.provider;
+    button.setAttribute('aria-checked',String(only === 'both' || only === provider));
+    button.disabled = only === provider;
+    button.onclick = () => change({only:only !== 'both' ? 'both' : provider === 'kinokino' ? 'lordfilm' : 'kinokino'});
+  }
+  $('#site').replaceChildren(...enabled.map(s => new Option(s.name,s.id)));
+  $('#site').value = primary.id;
+  $('#site').disabled = enabled.length === 1;
+  $('#site').onchange = event => change({site:event.target.value});
+  $('#address').hidden = only === 'kinokino';
+  $('#lord').value = lord;
+  $('#lord').onchange = event => change({lord:event.target.value,
+    site:primary.id === 'kinokino' ? primary.id : event.target.value});
+  $('#resourceHint').hidden = only === 'both';
+  showSwitch();
+}
 $('#prev').onclick = () => { if (page > 0 && !loadingMore) display(page - 1); };
 $('#next').onclick = () => advance();
 $('#openKP').onclick = () => advance(true);
 document.addEventListener('keydown', event => {
+  if (!$('#settings').hidden) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      toggleSettings();
+    }
+    return;
+  }
   if ($('nav').hidden || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
   if (event.key === 'PageDown' || event.key === 'PageUp') {
     event.preventDefault();
@@ -521,7 +665,7 @@ input.oninput = refresh;
 $('form').onsubmit = event => {
   event.preventDefault();
   if (list.children.length) list.children[Math.max(0, selected)].querySelector('.open').click();
-  else if (!$('#current').hidden) $('#go').click();
+  else if (!$('#current').hidden) openItem(currentItem,currentTab);
 };
 input.onkeydown = event => {
   const count = list.children.length;
@@ -535,10 +679,34 @@ input.onkeydown = event => {
   }
 };
 
+async function currentCard(tab) {
+  const item = Kino.parseLink(tab?.url);
+  if (!item) return null;
+  let timer;
+  try {
+    const details = await Promise.race([
+      chrome.tabs.sendMessage(tab.id, {type:'kinokino-card',key:Kino.key(item)}, {frameId:0}),
+      new Promise(resolve => { timer = setTimeout(resolve, 450); })
+    ]);
+    item.title = Kino.cardTitle(details?.title);
+    if (!privateWindow) item.poster = Kino.posterUrl(details?.poster);
+  } catch {
+    // Tabs opened before installation may not have a content script yet.
+    item.title = Kino.cardTitle(tab.title);
+  } finally { clearTimeout(timer); }
+  return item;
+}
+
 async function init() {
   [currentTab] = await chrome.tabs.query({currentWindow:true, active:true}).catch(() => []);
   privateWindow ||= Boolean(currentTab?.incognito);
+  const card = currentCard(currentTab);
+  if (!privateWindow) autoSwitch = await chrome.permissions.contains(Kino.checkPermission).catch(() => false);
+  await Kino.bindSettings(document.documentElement,privateWindow,$('#siteWarning'),showSettings);
+  $('#settingsButton').disabled = false;
+  currentItem = await card;
   if (privateWindow) {
+    $('#settingsNote').textContent = 'В режиме инкогнито изменения действуют только до закрытия этого окна.';
     $('#sections').hidden = true;
     warn('В режиме инкогнито избранное и история отключены.');
   } else {
@@ -547,16 +715,6 @@ async function init() {
       warn('Не удалось подтвердить запись в историю. Проверьте последние открытия.');
       await chrome.action.setBadgeText({text:''});
     }
-  }
-  currentItem = Kino.parseLink(currentTab?.url);
-  if (currentItem) {
-    currentItem.title = Kino.cardTitle(currentTab.title);
-    const item = currentItem;
-    if (!privateWindow) chrome.tabs.sendMessage(currentTab.id, {
-      type:'kinokino-poster', target:Kino.target(item)
-    }, {frameId:0}).then(result => {
-      item.poster = Kino.posterUrl(result?.poster);
-    }).catch(() => {});
   }
   if (view === 'search' && input.value.trim() && !Kino.parseLink(input.value)) {
     if (records.length) display(page);

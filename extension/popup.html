@@ -13,8 +13,45 @@
   <header>
     <img width="28" height="28" src="icon48.png" alt="">
     <h1>Кино <span>по клику</span></h1>
-    <span class="source">Кинопоиск</span>
+    <h1 id="settingsTitle" hidden>Настройки</h1>
+    <button id="settingsButton" aria-label="Настройки" title="Настройки" aria-expanded="false" aria-controls="settings" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 2-.6 2.4-2 .9-2.2-1.1-2 3.5L5 9.5V12l-1.8 1.8 2 3.5 2.2-.9 2 1.1L10 20h4l.6-2.5 2-1.1 2.2.9 2-3.5L19 12V9.5l1.8-1.8-2-3.5-2.2 1.1-2-.9L14 2z" transform="translate(0 1)"/><circle cx="12" cy="12" r="3"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+    </button>
   </header>
+  <p id="siteWarning" role="alert"></p>
+  <section id="settings" aria-labelledby="settingsTitle" hidden>
+    <h2>Тема</h2>
+    <div id="themes" role="group" aria-label="Тема оформления">
+      <button data-theme="auto"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>Авто</button>
+      <button data-theme="light"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>Светлая</button>
+      <button data-theme="dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z"/></svg>Тёмная</button>
+    </div>
+    <h2>Сайты на карточках</h2>
+    <div id="resources">
+      <button role="switch" data-provider="kinokino">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l13-8z"/></svg>
+        <span>KinoKino<small>Открыть карточку</small></span>
+      </button>
+      <button role="switch" data-provider="lordfilm">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+        <span>LordFilm<small>Найти фильм или сериал</small></span>
+      </button>
+    </div>
+    <p id="resourceHint" hidden>Чтобы убрать этот сайт, сначала включите второй.</p>
+    <label class="setting">По умолчанию<select id="site"></select></label>
+    <label class="setting" id="address">Адрес LordFilm
+      <select id="lord">
+        <option value="lordfilm">303.lordfilm64.com</option>
+        <option value="mirror">rm.lordfilm5.pro</option>
+      </select>
+    </label>
+    <button id="fallback" role="switch" aria-checked="false" aria-describedby="checkNote">Автопереход на LordFilm</button>
+    <p id="checkNote">Проверять kinokino.vip, kinokino.red и brogiro.lat при показе карточек не чаще раза в час. Сайты видят IP, но не название и номер фильма. При недоступности адресов Enter и название откроют LordFilm.</p>
+    <p id="paused" hidden>Для проверки включите оба сайта и выберите KinoKino по умолчанию.</p>
+    <p id="settingsNote">Выбрать сайт вручную можно на самой карточке.</p>
+    <button id="done">Готово</button>
+  </section>
   <main>
     <div id="sections" role="group" aria-label="Разделы">
       <button data-view="search" aria-pressed="true">
@@ -35,10 +72,7 @@
       </button>
     </form>
     <div id="current" hidden>
-      <button id="go" type="button">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4c0-1 1-2 2-1l14 8q1.5 1 0 2L7 21c-1 1-2 0-2-1Z"/></svg>
-        Открыть на KinoKino
-      </button>
+      <div class="sources"></div>
       <div id="currentSave"></div>
     </div>
     <div id="historyTools" hidden>
@@ -53,6 +87,10 @@
     <p id="warning" role="alert" hidden></p>
     <button id="retryLists" hidden>Обновить списки</button>
     <p id="status" role="status"></p>
+    <div id="shortId" role="status" hidden>
+      Короткий номер может дать неточные результаты на LordFilm. Попробуйте найти фильм по названию.
+      <button id="byNumber"></button>
+    </div>
     <button id="openKP" hidden>Открыть Кинопоиск в фоне и продолжить</button>
     <div id="results"></div>
     <nav hidden aria-label="Страницы результатов">
@@ -61,7 +99,7 @@
       <button id="next" title="Следующая страница (Page Down)">Далее<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
     </nav>
     <button id="retry" hidden>Повторить поиск</button>
-    <footer hidden><kbd>↑</kbd><kbd>↓</kbd> Выбрать <kbd>Enter</kbd> Открыть</footer>
+    <footer hidden><kbd>↑</kbd><kbd>↓</kbd> Выбрать <kbd>Enter</kbd> <span id="enterSite" aria-live="polite"></span></footer>
   </main>
   <template id="removeIcon">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>

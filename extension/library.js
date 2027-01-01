@@ -23,7 +23,7 @@ export const Library = (() => {
   }
 
   function card(item) {
-    if (!item || !Kino.target(item)) throw Error('Invalid card');
+    if (!Kino.key(item)) throw Error('Invalid card');
     const result = {type:item.type, id:String(item.id)};
     if (typeof item.title === 'string') result.title = item.title.trim().slice(0,200);
     if (typeof item.years === 'string' && /^\d{4}(?:–\d{4})?$/.test(item.years)) result.years = item.years;
@@ -81,12 +81,15 @@ export const Library = (() => {
   function authorize(message, sender, runtime) {
     if (sender.id !== runtime.id || !message || sender.tab?.incognito) return null;
     if (sender.url === runtime.getURL('popup.html')) return {message, popup:true};
-    // A page button can only report its own card, never read or manage the lists.
-    if (sender.frameId !== 0 || message.action !== 'visit' ||
-        !/^https:\/\/(?:www\.)?kinopoisk\.ru\//.test(sender.url)) return null;
-    const current = Kino.parseLink(sender.url);
-    if (!current || !message.item || Kino.target(current) !== Kino.target(message.item)) return null;
-    const visit = {action:'visit', item:{...current, title:Kino.cardTitle(message.item.title)}};
+    // A page can only open its own card in its own tab.
+    // After pushState Chrome keeps the original document URL in sender.url.
+    const origin = sender.url?.match(/^https:\/\/(?:www\.)?kinopoisk\.ru\//)?.[0];
+    if (sender.frameId !== 0 || message.action !== 'open' || !origin ||
+        !Number.isInteger(sender.tab?.id) || !sender.tab.url?.startsWith(origin) || sender.tab.pendingUrl) return null;
+    const current = Kino.parseLink(sender.tab.url);
+    if (!current || Kino.key(current) !== Kino.key(message.item)) return null;
+    const visit = {action:'open', item:{...current, title:Kino.cardTitle(message.item.title)},
+      site:message.site, allowShort:message.allowShort === true, sourceTab:{id:sender.tab.id,url:sender.tab.url}};
     if (message.item.poster && Kino.posterUrl(message.item.poster) === message.item.poster)
       visit.item.poster = message.item.poster;
     return {message:visit, popup:false};

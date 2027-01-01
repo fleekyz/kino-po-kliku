@@ -7,14 +7,15 @@ const vm = require('node:vm');
 const source = name => fs.readFileSync(path.join(__dirname,'..','extension',name),'utf8');
 const poster = 'https://avatars.mds.yandex.net/get-kinopoisk-image/1/current/100x150';
 
-function page({origin='https://www.kinopoisk.ru',canonical,fetch,ogImage=poster} = {}) {
+function page({origin='https://www.kinopoisk.ru',canonical,ogUrl,fetch,ogImage=poster} = {}) {
   let listener;
-  const host = {attachShadow:()=>({append(){}}),setAttribute(){},hasAttribute(){},addEventListener(){}};
+  const host = {attachShadow:()=>({append(){}}),append(){},replaceChildren(){},setAttribute(){},hasAttribute(){},addEventListener(){}};
   const document = {
-    createElement:()=>host,body:{append(){}},
+    createElement:()=>host,body:{append(){}},title:'Дюна — Кинопоиск',
     querySelectorAll:()=>[],
     querySelector(selector) {
       if (selector.includes('canonical')) return {href:canonical};
+      if (selector.includes('og:url')) return {content:ogUrl};
       if (selector.includes('og:image')) return {content:ogImage};
       if (selector.includes('poster')) return {src:poster.replace('current','recommendation')};
     }
@@ -23,20 +24,31 @@ function page({origin='https://www.kinopoisk.ru',canonical,fetch,ogImage=poster}
     onMessage:{addListener:fn=>{listener=fn;}}};
   const location = new URL(origin+'/film/7/');
   vm.runInNewContext(source('kino.js')+'\n'+source('page.js'),{
-    document, location, chrome:{runtime}, window:{addEventListener(){}}, URL, fetch, AbortSignal,
+    document, location, chrome:{runtime,extension:{inIncognitoContext:true}}, window:{addEventListener(){},matchMedia:()=>({addEventListener(){}})}, Option:class {}, URL, fetch, AbortSignal,
     MutationObserver:class {observe(){}}, ResizeObserver:class {observe(){}}, requestAnimationFrame:fn=>fn()
   });
   return (message,sender={id:'test',url:runtime.getURL('popup.html')}) =>
     new Promise(resolve=>{if (!listener(message,sender,resolve)) resolve(null);});
 }
 
-const current = {type:'kinokino-poster',target:'https://www.kinokino.vip/film/7/'};
+const current = {type:'kinokino-card',key:'film/7'};
 const more = {type:'kinokino-more',query:'Дюна'};
 test('Poster comes from the current card, never a global recommendation', async () => {
   assert.equal((await page()(current)).poster,poster);
   assert.equal((await page({ogImage:null})(current)).poster,null);
   assert.equal((await page({canonical:'https://www.kinopoisk.ru/film/8/'})(current)).poster,null);
-  assert.equal(await page()({...current,target:'wrong'}),null);
+  assert.equal(await page()({...current,key:'series/7'}),null);
+});
+
+test('A conflicting canonical or Open Graph address invalidates title and poster together',async()=>{
+  const good='https://www.kinopoisk.ru/film/7/';
+  const old='https://www.kinopoisk.ru/film/8/';
+  assert.equal((await page({canonical:good,ogUrl:good})(current)).title,'Дюна');
+  for(const refs of [{canonical:old},{canonical:good,ogUrl:old},{ogUrl:old}]) {
+    const result=await page(refs)(current);
+    assert.equal(result.title,'');
+    assert.equal(result.poster,null);
+  }
 });
 
 test('Only this popup can request additional results on www, never for a URL', async () => {
